@@ -43,6 +43,9 @@ uint32_t wii_vi_xfb_bottom(void);
 // Advance one field/retrace.
 bool wii_vi_tick_vblank(void);
 
+// Advance scan fields according to elapsed host time.
+void wii_vi_update(void);
+
 // True while any display interrupt is asserted and unmasked.
 bool wii_vi_irq_pending(void);
 

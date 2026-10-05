@@ -5,12 +5,16 @@
 
 #include "mem/wii_mmio.h"
 
+#include <coreinit/time.h>
+
 #include <string.h>
 
 static uint8_t s_regs[WII_VI_SIZE];
 
 static bool     s_field_top;     // parity of the field about to scan out
 static uint64_t s_field_count;
+static uint64_t s_last_host_ticks;
+static uint64_t s_field_remainder;
 
 static uint16_t rd16(uint32_t off) {
     return (uint16_t)((s_regs[off] << 8) | s_regs[off + 1]);
@@ -54,6 +58,8 @@ void wii_vi_reset(void) {
     memset(s_regs, 0, sizeof(s_regs));
     s_field_top   = true;
     s_field_count = 0;
+    s_last_host_ticks = (uint64_t)OSGetTime();
+    s_field_remainder = 0;
     wr16(WII_VI_VERTICAL_TIMING, 6u);
     wr16(WII_VI_CONTROL, 1u);
     wr32(WII_VI_DISPLAY_INT_0, (1u << 28) | (263u << 16) | 430u);
@@ -130,6 +136,23 @@ bool wii_vi_tick_vblank(void) {
     ++s_field_count;
 
     return wii_vi_irq_pending();
+}
+
+void wii_vi_update(void) {
+    const uint64_t now = (uint64_t)OSGetTime();
+    const uint64_t elapsed = now - s_last_host_ticks;
+    s_last_host_ticks = now;
+
+    const bool pal = ((rd16(WII_VI_CONTROL) >> 8) & 0x3u) == 1u;
+    const uint64_t numerator = pal ? 50u : 60000u;
+    const uint64_t denominator = OSSecondsToTicks(pal ? 1u : 1001u);
+    const uint64_t scaled = elapsed * numerator + s_field_remainder;
+    uint64_t fields = scaled / denominator;
+    s_field_remainder = scaled % denominator;
+    while (fields != 0) {
+        wii_vi_tick_vblank();
+        --fields;
+    }
 }
 
 bool wii_vi_irq_pending(void) {
