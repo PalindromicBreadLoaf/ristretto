@@ -55,6 +55,10 @@ typedef struct {
     uint32_t last_transfer_pc;    // most recent guest control-transfer instruction
     uint32_t last_transfer_word;
     uint32_t last_transfer_target;
+    uint32_t last_transfer_start; // start and emitted length of its containing block
+    uint32_t last_transfer_count;
+    uint32_t hot_block_pc;        // start PC of the block executed most this slice
+    uint32_t hot_block_count;     // times that block ran
     uint32_t transfer_count;
     PpcXlateTransfer transfers[PPC_XLATE_TRANSFER_TRACE];
 } PpcXlateSession;
