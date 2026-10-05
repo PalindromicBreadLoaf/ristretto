@@ -51,6 +51,7 @@
 #include "ios/ios_ipc.h"
 #include "mem/wii_memory.h"
 #include "mem/wii_mmio.h"
+#include "mem/wii_pe.h"
 #include "mem/wii_si.h"
 #include "mem/wii_vi.h"
 
@@ -339,7 +340,12 @@ static bool selfTestDiscBoot(void) {
         wii_read_u32(0x8000003C) != FST_SIZE ||
         wii_read_u32(0x80000030) != expected_arena_lo ||
         memcmp(wii_mem_ptr(0x80003180), "RTST", 4) != 0 ||
-        wii_read_u32(0x80003140) != 53 || wii_read_u32(0x80003188) != 53 ||
+        wii_read_u32(0x80003140) != 0x0035161Fu || wii_read_u32(0x80003144) != 0x00030110u ||
+        wii_read_u32(0x80003118) != WII_MEM2_SIZE ||
+        wii_read_u32(0x80003128) != 0x935E0000u ||
+        wii_read_u32(0x80003130) != 0x935E0000u ||
+        wii_read_u32(0x80003134) != 0x93600000u ||
+        wii_read_u32(0x80003188) != 53 ||
         wii_read_u32(0x80003194) != 0 || wii_read_u32(0x80003198) != 0 ||
         memcmp(wii_mem_ptr(expected_fst_ea), expected_fst, sizeof(expected_fst)) != 0 ||
         wii_read_u32(TEST_TEXT_EA) != 0x7C13FBA6 ||
@@ -357,8 +363,6 @@ static bool selfTestDiscBoot(void) {
 // A boot.dol read from SD and kept until we run it.
 static uint8_t *g_dol_buf = NULL;
 static long     g_dol_len = 0;
-static DolLoadResult g_disc_dol;
-static bool g_disc_dol_loaded;
 static Disc g_disc;
 static bool g_disc_mounted;
 static GXSubmitter g_gx_submit;
@@ -418,6 +422,11 @@ static void gxWriteGuest(void *user, uint32_t ea, const void *src, uint32_t size
     wii_mem_write(ea, src, size);
 }
 
+static void gxNotifyBp(void *user, uint8_t command, uint32_t value) {
+    (void)user;
+    wii_pe_notify_bp(command, value);
+}
+
 // Read boot.dol off SD into g_dol_buf.
 static void tryLoadDolFromSd(void) {
     if (!ensureSdCardMounted()) {
@@ -465,7 +474,9 @@ static uint32_t g_guest_xfb = 0;
 #define GUEST_STARTUP_SLICE_BLOCKS 200000u
 #define GUEST_STARTUP_MAX_SLICES   12u
 #define GUEST_BOOTSTRAP_PROBE_BLOCKS 2048u
-#define GUEST_FRAME_SLICE_BLOCKS   2049u
+// TODO: throttle back toward one VI field per host frame.
+#define GUEST_FRAME_SLICE_BLOCKS   32768u
+#define GUEST_PROGRESS_LOG_SLICES  60u
 #define WII_BOOT_STACK             0x816FFFF0u
 #define WII_BOOT_MSR               0x00002032u
 #define WII_BOOT_HID0              0x0011C664u
@@ -473,13 +484,14 @@ static uint32_t g_guest_xfb = 0;
 #define WII_BOOT_HID2              0xE0000000u
 #define WII_BOOT_HID4              0x83900000u
 #define PPC_RFI                    0x4C000064u
+#define PPC_DECREMENTER_VECTOR     0x00000900u
 #define PPC_BLR                    0x4E800020u
 #define APPLOADER_FUNCTIONS_EA     0x80004000u
 #define APPLOADER_REPORT_EA        0x81300000u
 #define APPLOADER_COPY_ADDR_EA     (APPLOADER_REPORT_EA + 4u)
 #define APPLOADER_COPY_SIZE_EA     (APPLOADER_REPORT_EA + 8u)
 #define APPLOADER_COPY_OFFSET_EA   (APPLOADER_REPORT_EA + 12u)
-#define APPLOADER_RETURN_EA        0x80003000u
+#define APPLOADER_RETURN_EA        0x00000000u
 #define APPLOADER_CALL_BLOCKS      200000u
 #define APPLOADER_MAX_CALLS        64u
 
@@ -514,31 +526,48 @@ static void logGuestCode(uint32_t ea) {
                  wii_read_u32(ea + 8u), wii_read_u32(ea + 12u));
 }
 
-static bool runGuestCall(PpcContext *context, uint32_t entry, uint32_t r3,
-                         uint32_t r4, uint32_t r5, uint32_t *return_value,
-                         const char *name) {
+static void logGuestBlock(uint32_t ea, uint32_t count) {
+    if (count > 32u)
+        count = 32u;
+    for (uint32_t i = 0; i < count; i += 4u) {
+        WHBLogPrintf("guest: block @0x%08X %08X %08X %08X %08X",
+                     ea + i * 4u, wii_read_u32(ea + i * 4u),
+                     wii_read_u32(ea + (i + 1u) * 4u),
+                     wii_read_u32(ea + (i + 2u) * 4u),
+                     wii_read_u32(ea + (i + 3u) * 4u));
+    }
+}
+
+static bool runGuestFunction(PpcContext *context, uint32_t entry, uint32_t *return_value,
+                             const char *name) {
     context->pc = entry;
     context->lr = APPLOADER_RETURN_EA;
-    context->gpr[3] = r3;
-    context->gpr[4] = r4;
-    context->gpr[5] = r5;
     for (uint32_t slice = 0; slice < GUEST_STARTUP_MAX_SLICES; ++slice) {
-        PpcXlateSession session;
-        PpcXlateResult result = ppc_xlate_run(context, context->pc, APPLOADER_RETURN_EA,
-                                               APPLOADER_CALL_BLOCKS, &session);
-        if (result == PPC_XLATE_OK && session.stop == PPC_XSTOP_STOP_PC) {
+        uint32_t executed = 0;
+        PpcInterpResult result = ppc_interp_run(context, APPLOADER_RETURN_EA,
+                                                 APPLOADER_CALL_BLOCKS, &executed);
+        if (result == PPC_INTERP_STOP) {
             *return_value = context->gpr[3];
             return true;
         }
-        if (result != PPC_XLATE_OK || session.stop != PPC_XSTOP_BUDGET) {
-            WHBLogPrintf("boot: apploader %s stopped result=%d stop=%d pc=0x%08X",
-                         name, result, session.stop, context->pc);
+        if (result != PPC_INTERP_LIMIT) {
+            WHBLogPrintf("boot: apploader %s stopped result=%d pc=0x%08X",
+                         name, result, context->pc);
             return false;
         }
     }
     WHBLogPrintf("boot: apploader %s exceeded %u blocks", name,
                  GUEST_STARTUP_MAX_SLICES * APPLOADER_CALL_BLOCKS);
     return false;
+}
+
+static bool runGuestCall(PpcContext *context, uint32_t entry, uint32_t r3,
+                         uint32_t r4, uint32_t r5, uint32_t *return_value,
+                         const char *name) {
+    context->gpr[3] = r3;
+    context->gpr[4] = r4;
+    context->gpr[5] = r5;
+    return runGuestFunction(context, entry, return_value, name);
 }
 
 static bool runDiscApploader(Disc *disc, PpcContext *context, uint32_t *launch_entry) {
@@ -563,39 +592,48 @@ static bool runDiscApploader(Disc *disc, PpcContext *context, uint32_t *launch_e
                  init, main_fn, close);
 
     wii_write_u32(APPLOADER_REPORT_EA, PPC_BLR);
-    if (!runGuestCall(context, init, APPLOADER_REPORT_EA, 0, 0, &result, "init"))
+    context->gpr[3] = APPLOADER_REPORT_EA;
+    if (!runGuestFunction(context, init, &result, "init"))
         return false;
 
+    bool complete = false;
     for (uint32_t i = 0; i < APPLOADER_MAX_CALLS; ++i) {
         if (!runGuestCall(context, main_fn, APPLOADER_COPY_ADDR_EA, APPLOADER_COPY_SIZE_EA,
                           APPLOADER_COPY_OFFSET_EA, &result, "main"))
             return false;
-        if (result == 0)
+        if (result == 0) {
+            complete = true;
             break;
+        }
 
         const uint32_t destination = wii_read_u32(APPLOADER_COPY_ADDR_EA);
         const uint32_t size = wii_read_u32(APPLOADER_COPY_SIZE_EA);
         const uint64_t offset = (uint64_t)wii_read_u32(APPLOADER_COPY_OFFSET_EA) << 2;
         WHBLogPrintf("boot: apploader copy %u result=%u dst=0x%08X size=0x%X off=0x%llX",
                      i, result, destination, size, (unsigned long long)offset);
-        if (size == 0) {
-            result = 0;
-            break;
-        }
-        if (size == 0 || !wii_mem_range(destination, size) ||
-            !disc_read_partition(disc, offset, wii_mem_ptr(destination), size)) {
+        if (size != 0 && (!wii_mem_range(destination, size) ||
+                          !disc_read_partition(disc, offset, wii_mem_ptr(destination), size))) {
             WHBLogPrintf("boot: apploader copy %u invalid dst=0x%08X size=0x%X off=0x%llX",
                          i, destination, size, (unsigned long long)offset);
             return false;
         }
-        ppc_xlate_invalidate_cache();
+        if (size != 0) {
+            if (size >= sizeof(uint32_t))
+                WHBLogPrintf("boot: apploader copy %u data=0x%08X", i,
+                             wii_read_u32(destination));
+            ppc_xlate_invalidate_cache();
+        }
     }
-    if (result != 0) {
+    if (!complete) {
         WHBLogPrintf("boot: apploader exceeded %u section copies", APPLOADER_MAX_CALLS);
         return false;
     }
-    if (!runGuestCall(context, close, 0, 0, 0, launch_entry, "close") || !*launch_entry)
+    if (!runGuestFunction(context, close, launch_entry, "close"))
         return false;
+    if (!*launch_entry) {
+        WHBLogPrint("boot: apploader close returned no launch entry");
+        return false;
+    }
 
     WHBLogPrintf("boot: apploader selected entry=0x%08X", *launch_entry);
     return true;
@@ -616,6 +654,26 @@ static void runGuestSlice(uint32_t block_budget, bool bootstrap_probe) {
                      session.blocks_run, session.stop, g_guest_run.context.pc);
         logGuestTransfers("bootstrap", &session);
     }
+    if (!bootstrap_probe && g_guest_run.slices_run % GUEST_PROGRESS_LOG_SLICES == 0) {
+        const uint32_t r31 = g_guest_run.context.gpr[31];
+        const uint32_t r31_status_ea = r31 + 0x6C08u;
+        WHBLogPrintf("guest: progress slices=%u blocks=%llu pc=0x%08X r3=0x%08X r4=0x%08X r1=0x%08X r31=0x%08X r31+6C08[0x%08X]=0x%08X cr=0x%08X",
+                     g_guest_run.slices_run, (unsigned long long)g_guest_run.blocks_run,
+                     g_guest_run.context.pc, g_guest_run.context.gpr[3],
+                     g_guest_run.context.gpr[4], g_guest_run.context.gpr[1], r31,
+                     r31_status_ea, wii_read_u32(r31_status_ea),
+                     g_guest_run.context.cr);
+        const uint32_t pc = g_guest_run.context.pc;
+        WHBLogPrintf("guest: progress code @0x%08X %08X %08X %08X %08X %08X",
+                     pc - 8u, wii_read_u32(pc - 8u), wii_read_u32(pc - 4u),
+                     wii_read_u32(pc), wii_read_u32(pc + 4u), wii_read_u32(pc + 8u));
+        const uint32_t hot = session.hot_block_pc;
+        WHBLogPrintf("guest: progress hot @0x%08X ran=%u code %08X %08X %08X %08X %08X",
+                     hot, session.hot_block_count, wii_read_u32(hot),
+                     wii_read_u32(hot + 4u), wii_read_u32(hot + 8u),
+                     wii_read_u32(hot + 12u), wii_read_u32(hot + 16u));
+        logGuestTransfers("progress", &session);
+    }
     if (result != PPC_XLATE_OK) {
         WHBLogPrintf("guest: translator stopped with status %d", result);
         g_guest_run.active = false;
@@ -627,6 +685,8 @@ static void runGuestSlice(uint32_t block_budget, bool bootstrap_probe) {
                          session.last_transfer_pc, session.last_transfer_word,
                          session.last_transfer_target, g_guest_run.context.lr,
                          g_guest_run.context.ctr);
+        if (session.last_transfer_count)
+            logGuestBlock(session.last_transfer_start, session.last_transfer_count + 1u);
         logGuestTransfers("", &session);
         WHBLogPrintf("guest: fault state r3=0x%08X r4=0x%08X r1=0x%08X cr=0x%08X msr=0x%08X",
                      g_guest_run.context.gpr[3], g_guest_run.context.gpr[4],
@@ -645,14 +705,14 @@ static void runGuestSlice(uint32_t block_budget, bool bootstrap_probe) {
 }
 
 static void loadAndRunGuestDol(void) {
-    DolLoadResult r;
-    if (g_disc_mounted && g_disc.is_wii && g_disc.part_open &&
-        boot_dol_from_disc(&g_disc, &g_disc_dol)) {
-        g_disc_dol_loaded = true;
-        WHBLogPrint("boot: selected main DOL from mounted disc");
-    }
-    if (g_disc_dol_loaded) {
-        r = g_disc_dol;
+    const bool disc_boot = g_disc_mounted && g_disc.is_wii && g_disc.part_open;
+    DolLoadResult r = {0};
+    if (disc_boot) {
+        if (!boot_prepare_disc(&g_disc)) {
+            WHBLogPrint("boot: could not prepare mounted disc for apploader boot");
+            return;
+        }
+        WHBLogPrint("boot: selected mounted disc apploader");
     } else {
         if (!g_dol_buf) return;
         if (!boot_dol_from_buffer(g_dol_buf, (uint32_t)g_dol_len, NULL, &r)) {
@@ -660,9 +720,10 @@ static void loadAndRunGuestDol(void) {
             return;
         }
     }
-    WHBLogPrintf("boot: %s DOL loaded OK entry=0x%08X image=0x%08X..0x%08X (%s)",
-                 g_disc_dol_loaded ? "disc" : "SD",
-                 r.entry_point, r.image_lo, r.image_hi, r.is_wii ? "Wii" : "GC");
+    if (!disc_boot) {
+        WHBLogPrintf("boot: SD DOL loaded OK entry=0x%08X image=0x%08X..0x%08X (%s)",
+                     r.entry_point, r.image_lo, r.image_hi, r.is_wii ? "Wii" : "GC");
+    }
 
     if (!wii_mem_fastmem_window()) {
         WHBLogPrint("guest: fastmem window unavailable, cannot run DOL");
@@ -671,9 +732,14 @@ static void loadAndRunGuestDol(void) {
 
     // Fresh VI / IPC / write-gather state for the guest run.
     wii_mmio_reset();
+    ios_ipc_init();
 
     gx_submit_shutdown(&g_gx_submit);
-    GXDrawCallbacks gx_callbacks = {.read_guest = gxReadGuest, .write_guest = gxWriteGuest};
+    GXDrawCallbacks gx_callbacks = {
+        .read_guest = gxReadGuest,
+        .write_guest = gxWriteGuest,
+        .notify_bp = gxNotifyBp,
+    };
     bool capture_gx = gx_submit_init(&g_gx_submit, &gx_callbacks);
     if (capture_gx) {
         if (gx_draw_enable_live_replay(&g_gx_submit.draw))
@@ -695,19 +761,21 @@ static void loadAndRunGuestDol(void) {
     g_guest_run.context.hid4   = WII_BOOT_HID4;
     wii_write_u32(0x00000300, PPC_RFI);
     wii_write_u32(0x00000800, PPC_RFI);
+    wii_write_u32(PPC_DECREMENTER_VECTOR, PPC_RFI);
     wii_write_u32(0x00000C00, PPC_RFI);
 
     uint32_t launch_entry = r.entry_point;
-    if (g_disc_dol_loaded && !runDiscApploader(&g_disc, &g_guest_run.context, &launch_entry))
+    if (disc_boot && !runDiscApploader(&g_disc, &g_guest_run.context, &launch_entry)) {
         WHBLogPrint("boot: apploader failed");
+        return;
+    }
     g_guest_run.context.pc     = launch_entry;
     g_guest_run.active         = true;
     g_guest_run.capture_gx     = capture_gx;
     WHBLogPrintf("guest: boot stack=0x%08X msr=0x%08X hid4=0x%08X",
                  g_guest_run.context.gpr[1], g_guest_run.context.msr,
                  g_guest_run.context.hid4);
-    if (g_disc_dol_loaded) {
-        logGuestCode(r.entry_point);
+    if (disc_boot) {
         logGuestCode(launch_entry);
         logGuestCode(0x80004270u);
         logGuestCode(0x80004600u);
@@ -721,7 +789,7 @@ static void loadAndRunGuestDol(void) {
         runGuestSlice(GUEST_STARTUP_SLICE_BLOCKS, false);
 
     if (!g_guest_xfb)
-        WHBLogPrint("guest: VI never configured XFB. Showing test shader.");
+        WHBLogPrint("guest: awaiting VI XFB configuration");
     else if (g_guest_run.active)
         WHBLogPrint("guest: frame scheduler armed");
 }
@@ -820,7 +888,7 @@ static void tryMountDiscFromSd(void) {
     memcpy(id, boot, 6);
     WHBLogPrintf("disc: game partition @0x%llx decrypted OK, boot id=%s",
                  (unsigned long long)part, id);
-    WHBLogPrint("boot: mounted disc main DOL will be loaded before guest execution");
+    WHBLogPrint("boot: mounted disc apploader will load the title before guest execution");
 }
 
 int main(int argc, char **argv) {
@@ -983,56 +1051,61 @@ int main(int argc, char **argv) {
     bool guest_replay_submitted = false;
     bool guest_replay_failed = false;
 
-    // Present XFB instead of the test shader.
     bool presentGuest = false;
-    if (g_guest_xfb &&
-        makeAttributeBuffer(&fsPosBuffer, sFullscreenPos, 2 * sizeof(float), 4) &&
-        makeAttributeBuffer(&whiteBuffer, sWhite,         4 * sizeof(float), 4) &&
-        createXfbTexture(&xfbTexture)) {
-        GX2InitSampler(&linearSampler, GX2_TEX_CLAMP_MODE_CLAMP,
-                       GX2_TEX_XY_FILTER_MODE_LINEAR);
-        presentGuest = updateXfbTexture(&xfbTexture, g_guest_xfb);
-        WHBLogPrintf("present: %s", presentGuest ? "showing guest XFB"
-                                                 : "XFB unmapped");
-    }
+    bool xfb_setup_attempted = false;
 
     while (WHBProcIsRunning()) {
         wii_audio_tick();
 
         if (g_guest_run.active) {
+            wii_vi_update();
             if (guest_frame_started)
                 gx_submit_begin_frame(&g_gx_submit);
             guest_frame_started = true;
             runGuestSlice(GUEST_FRAME_SLICE_BLOCKS, false);
         }
 
+        if (g_guest_xfb && !xfb_setup_attempted) {
+            xfb_setup_attempted = true;
+            if (makeAttributeBuffer(&fsPosBuffer, sFullscreenPos, 2 * sizeof(float), 4) &&
+                makeAttributeBuffer(&whiteBuffer, sWhite,         4 * sizeof(float), 4) &&
+                createXfbTexture(&xfbTexture)) {
+                GX2InitSampler(&linearSampler, GX2_TEX_CLAMP_MODE_CLAMP,
+                               GX2_TEX_XY_FILTER_MODE_LINEAR);
+                presentGuest = updateXfbTexture(&xfbTexture, g_guest_xfb);
+            }
+            WHBLogPrintf("present: %s", presentGuest ? "showing guest XFB"
+                                                     : "XFB unavailable");
+        }
         if (presentGuest && g_guest_xfb)
             presentGuest = updateXfbTexture(&xfbTexture, g_guest_xfb);
 
         const bool liveReplayPending = g_guest_run.capture_gx &&
                                        g_gx_submit.draw.live_replay &&
                                        g_gx_submit.draw.nrecords != 0;
-        WHBGfxBeginRender();
 
         if (liveReplayPending) {
             const bool replayed = gx_draw_replay(&g_gx_submit.draw);
-            GX2ContextState *tv_context = WHBGfxGetTVContextState();
-            if (tv_context) GX2SetContextState(tv_context);
-            if (replayed && !guest_replay_submitted) {
+            const bool completed = gx_draw_complete_frame(&g_gx_submit.draw);
+            if (replayed && completed && !guest_replay_submitted) {
                 WHBLogPrint("gx: live EFB replay submitted");
                 guest_replay_submitted = true;
-            } else if (!replayed && !guest_replay_failed) {
+            } else if ((!replayed || !completed) && !guest_replay_failed) {
                 WHBLogPrint("gx: live EFB replay failed");
                 guest_replay_failed = true;
             }
         }
+
+        WHBGfxBeginRender();
+
+        const bool showFallback = !presentGuest && !g_guest_run.active;
 
         WHBGfxBeginRenderTV();
         WHBGfxClearColor(0.1f, 0.1f, 0.12f, 1.0f);
         if (presentGuest)
             drawQuadPass(fs, vs, ps, samplerLoc, &xfbTexture, &linearSampler,
                          &fsPosBuffer, &whiteBuffer, &texCoordBuffer, tevUniforms);
-        else
+        else if (showFallback)
             drawQuadPass(fs, vs, ps, samplerLoc, &texture, &sampler,
                          &positionBuffer, &colourBuffer, &texCoordBuffer, tevUniforms);
         WHBGfxFinishRenderTV();
@@ -1042,7 +1115,7 @@ int main(int argc, char **argv) {
         if (presentGuest)
             drawQuadPass(fs, vs, ps, samplerLoc, &xfbTexture, &linearSampler,
                          &fsPosBuffer, &whiteBuffer, &texCoordBuffer, tevUniforms);
-        else
+        else if (showFallback)
             drawQuadPass(fs, vs, ps, samplerLoc, &texture, &sampler,
                          &positionBuffer, &colourBuffer, &texCoordBuffer, tevUniforms);
         WHBGfxFinishRenderDRC();
@@ -1060,6 +1133,14 @@ exit:
                      g_guest_run.slices_run,
                      (unsigned long long)g_guest_run.blocks_run,
                      g_guest_run.active, g_guest_xfb);
+        const uint32_t r31 = g_guest_run.context.gpr[31];
+        const uint32_t r31_status_ea = r31 + 0x6C08u;
+        WHBLogPrintf("guest: final pc=0x%08X r3=0x%08X r4=0x%08X r1=0x%08X r31=0x%08X r31+6C08[0x%08X]=0x%08X cr=0x%08X",
+                     g_guest_run.context.pc, g_guest_run.context.gpr[3],
+                     g_guest_run.context.gpr[4], g_guest_run.context.gpr[1],
+                     r31, r31_status_ea, wii_read_u32(r31_status_ea),
+                     g_guest_run.context.cr);
+        logGuestCode(g_guest_run.context.pc);
     }
     if (g_guest_run.capture_gx) {
         GXSubmitStats gx_stats = gx_submit_stats(&g_gx_submit);
@@ -1067,27 +1148,37 @@ exit:
                      (unsigned long long)gx_stats.bytes_received,
                      (unsigned long long)gx_stats.bytes_decoded,
                      gx_stats.pending_bytes, gx_stats.primitives, gx_stats.vertices);
+        GXSubmitPendingInfo gx_pending = gx_submit_pending_info(&g_gx_submit);
+        if (gx_pending.pending_bytes) {
+            WHBLogPrintf("gx: pending op=%02X need=%u have=%u vat=%u nverts=%u vsize=%u",
+                         gx_pending.opcode, gx_pending.command_bytes,
+                         gx_pending.pending_bytes, gx_pending.vat,
+                         gx_pending.vertex_count, gx_pending.vertex_size);
+        }
         if (gx_stats.failed)
             WHBLogPrintf("gx: submission stopped after %u rejected WGP bytes",
                          gx_stats.rejected_bytes);
+        WiiPeStats pe_stats = wii_pe_stats();
+        WHBLogPrintf("pe: tokens=%u token-irq=%u finish-irq=%u token=%04X",
+                     pe_stats.token_commands, pe_stats.token_interrupts,
+                     pe_stats.finish_interrupts, pe_stats.token);
     }
     wii_mmio_set_wgp_sink(NULL, NULL);
-    if (procui_shutdown)
-        gx_submit_shutdown_after_gpu_idle(&g_gx_submit);
-    else
+    if (!procui_shutdown) {
         gx_submit_shutdown(&g_gx_submit);
-    if (texture.surface.image) {
-        free(texture.surface.image);
+        if (texture.surface.image)
+            free(texture.surface.image);
+        if (xfbTexture.surface.image)
+            free(xfbTexture.surface.image);
+        GX2RDestroyBufferEx(&positionBuffer, 0);
+        GX2RDestroyBufferEx(&colourBuffer, 0);
+        GX2RDestroyBufferEx(&texCoordBuffer, 0);
+        GX2RDestroyBufferEx(&fsPosBuffer, 0);
+        GX2RDestroyBufferEx(&whiteBuffer, 0);
+        WHBGfxFreeShaderGroup(&group);
+    } else {
+        WHBLogPrint("exit: deferring live GX2 resource release to process teardown");
     }
-    if (xfbTexture.surface.image) {
-        free(xfbTexture.surface.image);
-    }
-    GX2RDestroyBufferEx(&positionBuffer, 0);
-    GX2RDestroyBufferEx(&colourBuffer, 0);
-    GX2RDestroyBufferEx(&texCoordBuffer, 0);
-    GX2RDestroyBufferEx(&fsPosBuffer, 0);
-    GX2RDestroyBufferEx(&whiteBuffer, 0);
-    WHBGfxFreeShaderGroup(&group);
     free(g_dol_buf);
 
     if (g_disc_mounted) {

@@ -23,6 +23,29 @@
 #define OSBOOTINFO_PART_TYPE      0x00003194u
 #define OSBOOTINFO_PART_OFFSET    0x00003198u
 
+#define IOS_MEM1_SIZE             0x00003100u
+#define IOS_MEM1_SIM_SIZE         0x00003104u
+#define IOS_MEM1_END              0x00003108u
+#define IOS_MEM1_ARENA_LO         0x0000310Cu
+#define IOS_MEM1_ARENA_HI         0x00003110u
+#define IOS_MEM1_PLACEHOLDER      0x00003114u
+#define IOS_MEM2_SIZE             0x00003118u
+#define IOS_MEM2_SIM_SIZE         0x0000311Cu
+#define IOS_MEM2_END              0x00003120u
+#define IOS_MEM2_ARENA_LO         0x00003124u
+#define IOS_MEM2_ARENA_HI         0x00003128u
+#define IOS_MEM2_PLACEHOLDER      0x0000312Cu
+#define IOS_IPC_BUFFER_LO         0x00003130u
+#define IOS_IPC_BUFFER_HI         0x00003134u
+#define IOS_HOLLYWOOD_REVISION    0x00003138u
+#define IOS_PLACEHOLDER_3         0x0000313Cu
+#define IOS_BUILD_DATE            0x00003144u
+#define IOS_RESERVED_LO           0x00003148u
+#define IOS_RESERVED_HI           0x0000314Cu
+#define IOS_PLACEHOLDER_4         0x00003150u
+#define IOS_PLACEHOLDER_5         0x00003154u
+#define IOS_RAM_VENDOR            0x00003158u
+
 #define DISC_BOOT_DOL_OFFSET 0x420u
 #define DISC_BOOT_FST_OFFSET 0x424u
 #define DISC_BOOT_FST_SIZE   0x428u
@@ -36,6 +59,68 @@
 
 static uint32_t align_up(uint32_t v, uint32_t a) {
     return (v + (a - 1)) & ~(a - 1);
+}
+
+static uint32_t ios_build_version(uint32_t ios) {
+    switch (ios) {
+    case 50: return 0x00321319u;
+    case 51: return 0x00331219u;
+    case 52: return 0x0034161Du;
+    case 53: return 0x0035161Fu;
+    case 55: return 0x0037161Fu;
+    case 56: return 0x0038161Eu;
+    case 57: return 0x0039171Fu;
+    case 58: return 0x003A1820u;
+    case 59: return 0x003B2421u;
+    case 60: return 0x003C181Eu;
+    case 61: return 0x003D161Eu;
+    case 62: return 0x003E191Eu;
+    case 70: return 0x00461A1Fu;
+    case 80: return 0x00501B20u;
+    default: return ios;
+    }
+}
+
+static uint32_t ios_build_date(uint32_t ios) {
+    switch (ios) {
+    case 50: case 52: return 0x00101008u;
+    case 51: return 0x00071108u;
+    case 53: case 55: case 56: case 57: case 58: case 61: return 0x00030110u;
+    case 59: return 0x00101811u;
+    case 60: return 0x00112408u;
+    case 62: return 0x00022712u;
+    case 70: return 0x00060309u;
+    case 80: return 0x00030310u;
+    default: return 0;
+    }
+}
+
+static void boot_apply_ios_memory_layout(uint32_t ios) {
+    const uint32_t placeholder = 0xDEADBEEFu;
+
+    wii_write_u32(IOS_MEM1_SIZE, WII_MEM1_SIZE);
+    wii_write_u32(IOS_MEM1_SIM_SIZE, WII_MEM1_SIZE);
+    wii_write_u32(IOS_MEM1_END, 0x81800000u);
+    wii_write_u32(IOS_MEM1_ARENA_LO, 0);
+    wii_write_u32(IOS_MEM1_ARENA_HI, 0x81800000u);
+    wii_write_u32(IOS_MEM1_PLACEHOLDER, placeholder);
+    wii_write_u32(IOS_MEM2_SIZE, WII_MEM2_SIZE);
+    wii_write_u32(IOS_MEM2_SIM_SIZE, WII_MEM2_SIZE);
+    wii_write_u32(IOS_MEM2_END, 0x93600000u);
+    wii_write_u32(IOS_MEM2_ARENA_LO, 0x90000800u);
+    wii_write_u32(IOS_MEM2_ARENA_HI, 0x935E0000u);
+    wii_write_u32(IOS_MEM2_PLACEHOLDER, placeholder);
+    wii_write_u32(IOS_IPC_BUFFER_LO, 0x935E0000u);
+    wii_write_u32(IOS_IPC_BUFFER_HI, 0x93600000u);
+    wii_write_u32(IOS_HOLLYWOOD_REVISION, 0x00000011u);
+    wii_write_u32(IOS_PLACEHOLDER_3, placeholder);
+    wii_write_u32(OSBOOTINFO_IOS_VERSION, ios_build_version(ios));
+    wii_write_u32(IOS_BUILD_DATE, ios_build_date(ios));
+    wii_write_u32(IOS_RESERVED_LO, 0x93600000u);
+    wii_write_u32(IOS_RESERVED_HI, 0x93620000u);
+    wii_write_u32(IOS_PLACEHOLDER_4, placeholder);
+    wii_write_u32(IOS_PLACEHOLDER_5, placeholder);
+    wii_write_u32(IOS_RAM_VENDOR, 0x0000FF01u);
 }
 
 void boot_apply_params(const DolLoadResult *dol, const char *disc_id6) {
@@ -112,12 +197,26 @@ static bool boot_apply_disc_runtime(const Disc *disc) {
     }
     for (uint32_t i = 0; i < 4; ++i)
         wii_write_u8(OSBOOTINFO_DISC_ID_CHECK + i, (uint8_t)disc->game_id[i]);
-    wii_write_u32(OSBOOTINFO_IOS_VERSION, disc->part_ios_version);
+    boot_apply_ios_memory_layout(disc->part_ios_version);
     wii_write_u32(OSBOOTINFO_APPLOADER_IOS_VERSION, disc->part_ios_version);
     wii_write_u32(OSBOOTINFO_PART_TYPE, 0);  // data partition
     wii_write_u32(OSBOOTINFO_PART_OFFSET, (uint32_t)(disc->part_offset >> 2));
     WHBLogPrintf("boot: IOS%u from partition TMD", disc->part_ios_version);
     return true;
+}
+
+bool boot_prepare_disc(Disc *disc) {
+    if (!disc || !disc->part_open)
+        return false;
+
+    uint8_t disk_id[0x20];
+    if (!disc_read_raw(disc, 0, disk_id, sizeof(disk_id)))
+        return false;
+    wii_mem_write(OSBOOTINFO_DISK_ID, disk_id, sizeof(disk_id));
+    wii_write_u32(OSBOOTINFO_ARENA_LO, 0);
+    wii_write_u32(OSBOOTINFO_FST_ADDR, 0);
+    wii_write_u32(OSBOOTINFO_FST_SIZE, 0);
+    return boot_apply_disc_runtime(disc);
 }
 
 bool boot_dol_from_disc(Disc *disc, DolLoadResult *out) {
