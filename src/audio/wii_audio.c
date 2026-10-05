@@ -9,6 +9,7 @@
 #include <coreinit/time.h>
 #include <sndcore2/core.h>
 #include <sndcore2/voice.h>
+#include <whb/log.h>
 
 #include <string.h>
 
@@ -27,6 +28,14 @@
 #define DSP_CTRL_AID       (1u << 3)
 #define DSP_CTRL_AID_MASK  (1u << 4)
 #define DSP_CTRL_ARAM      (1u << 5)
+#define DSP_CTRL_ARAM_MASK (1u << 6)
+#define DSP_CTRL_DSP       (1u << 7)
+#define DSP_CTRL_MASK      (1u << 8)
+#define DSP_CTRL_HALT      (1u << 2)
+#define DSP_CTRL_INIT_CODE (1u << 10)
+#define DSP_CTRL_INIT      (1u << 11)
+#define DSP_INIT_MAIL      0x80544348u
+#define DSP_INIT_CODE_CYCLES 130u
 
 typedef struct {
     uint32_t ai_control;
@@ -34,8 +43,11 @@ typedef struct {
     uint32_t ai_counter;
     uint32_t ai_interrupt_timing;
     uint16_t dsp_control;
-    uint16_t dsp_mailbox_hi;
-    uint16_t dsp_mailbox_lo;
+    uint16_t dsp_mail_to_hi;
+    uint16_t dsp_mail_to_lo;
+    uint16_t dsp_mail_from_hi;
+    uint16_t dsp_mail_from_lo;
+    uint16_t dsp_init_code_cycles;
     uint32_t dma_config_source;
     uint32_t dma_source;
     uint16_t dma_blocks;
@@ -62,7 +74,15 @@ static uint32_t mask_value(uint32_t value, uint32_t size) {
 }
 
 bool wii_audio_is_mmio(uint32_t ea) {
-    return ea >= WII_DSP_BASE && ea < WII_DSP_BASE + 0x1000u;
+    return (ea >= WII_DSP_BASE && ea < WII_DSP_BASE + 0x1000u) ||
+           (ea >= WII_AI_BASE && ea < WII_AI_BASE + 0x10u) ||
+           (ea >= WII_AI_WII_BASE && ea < WII_AI_WII_BASE + 0x10u);
+}
+
+static uint32_t canonical_audio_ea(uint32_t ea) {
+    if (ea >= WII_AI_WII_BASE && ea < WII_AI_WII_BASE + 0x10u)
+        return ea - (WII_AI_WII_BASE - WII_AI_BASE);
+    return ea;
 }
 
 void wii_audio_reset(void) {
@@ -71,7 +91,7 @@ void wii_audio_reset(void) {
     memset(&s_audio, 0, sizeof(s_audio));
     s_audio.voice = voice;
     s_audio.ax_owned = ax_owned;
-    s_audio.dsp_control = 1u << 2;  // DSP starts halted until guest initialization.
+    s_audio.dsp_control = DSP_CTRL_HALT | DSP_CTRL_INIT;
     s_audio.ring_write = WII_AUDIO_RING_FRAMES / 4u;
     s_audio.last_tick = (uint64_t)OSGetTime();
     memset(s_ring, 0, sizeof(s_ring));
@@ -200,6 +220,16 @@ void wii_audio_advance(uint32_t frames) {
     if (s_audio.voice) DCFlushRange(s_ring, sizeof(s_ring));
 }
 
+void wii_audio_advance_guest_cycles(uint32_t cycles) {
+    if (!(s_audio.dsp_control & DSP_CTRL_INIT_CODE)) return;
+    if (cycles >= s_audio.dsp_init_code_cycles) {
+        s_audio.dsp_init_code_cycles = 0;
+        s_audio.dsp_control &= ~DSP_CTRL_INIT_CODE;
+    } else {
+        s_audio.dsp_init_code_cycles -= (uint16_t)cycles;
+    }
+}
+
 void wii_audio_tick(void) {
     uint64_t now = (uint64_t)OSGetTime();
     uint64_t elapsed = now - s_audio.last_tick;
@@ -213,16 +243,36 @@ void wii_audio_tick(void) {
 
 static void write16(uint32_t ea, uint16_t value) {
     switch (ea) {
+    case WII_DSP_MAIL_TO_DSP_HI:
+        s_audio.dsp_mail_to_hi = value;
+        return;
+    case WII_DSP_MAIL_TO_DSP_LO:
+        s_audio.dsp_mail_to_lo = value;
+        WHBLogPrintf("audio: DSP mail to %08X",
+                     ((uint32_t)s_audio.dsp_mail_to_hi << 16) | s_audio.dsp_mail_to_lo);
+        s_audio.dsp_mail_to_hi &= 0x7FFFu;
+        return;
     case WII_DSP_CONTROL:
         if (value & 1u) s_audio.dma_control = 0;
         if (value & DSP_CTRL_AID) s_audio.dsp_control &= ~DSP_CTRL_AID;
-        s_audio.dsp_control = (s_audio.dsp_control & ~(DSP_CTRL_AID_MASK | (1u << 2))) |
-                              (value & (DSP_CTRL_AID_MASK | (1u << 2)));
+        if (value & DSP_CTRL_ARAM) s_audio.dsp_control &= ~DSP_CTRL_ARAM;
+        if (value & DSP_CTRL_DSP) s_audio.dsp_control &= ~DSP_CTRL_DSP;
+        const bool start_init = (s_audio.dsp_control & DSP_CTRL_INIT) &&
+                                !(value & DSP_CTRL_INIT);
+        s_audio.dsp_control = (s_audio.dsp_control &
+                               (DSP_CTRL_AID | DSP_CTRL_ARAM | DSP_CTRL_DSP)) |
+                              (value & (DSP_CTRL_HALT | DSP_CTRL_AID_MASK | DSP_CTRL_ARAM_MASK |
+                                        DSP_CTRL_MASK | DSP_CTRL_INIT));
+        if (start_init) {
+            s_audio.dsp_control |= DSP_CTRL_INIT_CODE;
+            s_audio.dsp_init_code_cycles = DSP_INIT_CODE_CYCLES;
+            s_audio.dsp_mail_from_hi = (uint16_t)(DSP_INIT_MAIL >> 16);
+            s_audio.dsp_mail_from_lo = (uint16_t)DSP_INIT_MAIL;
+            WHBLogPrintf("audio: DSP init mail %08X", DSP_INIT_MAIL);
+        }
         return;
     case WII_DSP_ARAM_DMA_CNT_LO:
         s_audio.dsp_control |= DSP_CTRL_ARAM;
-        s_audio.dsp_mailbox_hi = 0x8000u;
-        s_audio.dsp_mailbox_lo = 0;
         return;
     case WII_DSP_AUDIO_DMA_START_HI:
         s_audio.dma_config_source = (s_audio.dma_config_source & 0x0000FFFFu) |
@@ -275,6 +325,7 @@ static void write32(uint32_t ea, uint32_t value) {
 
 void wii_audio_write(uint32_t ea, uint32_t value, uint32_t size) {
     wii_audio_tick();
+    ea = canonical_audio_ea(ea);
     value = mask_value(value, size);
     if (size == 4 && ea >= WII_DSP_BASE && ea < WII_DSP_BASE + 0x1000u) {
         write16(ea, (uint16_t)(value >> 16));
@@ -289,10 +340,13 @@ void wii_audio_write(uint32_t ea, uint32_t value, uint32_t size) {
 static uint16_t read16(uint32_t ea) {
     uint32_t value = 0;
     switch (ea) {
-    case WII_DSP_MAILBOX_HI: value = s_audio.dsp_mailbox_hi; break;
-    case WII_DSP_MAILBOX_LO: value = s_audio.dsp_mailbox_lo; break;
-    case WII_DSP_CPU_MAILBOX_HI: value = s_audio.dsp_mailbox_hi; break;
-    case WII_DSP_CPU_MAILBOX_LO: value = s_audio.dsp_mailbox_lo; break;
+    case WII_DSP_MAIL_TO_DSP_HI: value = s_audio.dsp_mail_to_hi; break;
+    case WII_DSP_MAIL_TO_DSP_LO: value = s_audio.dsp_mail_to_lo; break;
+    case WII_DSP_MAIL_FROM_DSP_HI: value = s_audio.dsp_mail_from_hi; break;
+    case WII_DSP_MAIL_FROM_DSP_LO:
+        value = s_audio.dsp_mail_from_lo;
+        s_audio.dsp_mail_from_hi &= 0x7FFFu;
+        break;
     case WII_DSP_CONTROL: value = s_audio.dsp_control; break;
     case WII_DSP_AUDIO_DMA_START_HI: value = s_audio.dma_config_source >> 16; break;
     case WII_DSP_AUDIO_DMA_START_LO: value = s_audio.dma_config_source & 0xFFFFu; break;
@@ -308,6 +362,7 @@ static uint16_t read16(uint32_t ea) {
 
 uint32_t wii_audio_read(uint32_t ea, uint32_t size) {
     wii_audio_tick();
+    ea = canonical_audio_ea(ea);
     if (size == 4 && ea >= WII_DSP_BASE && ea < WII_DSP_BASE + 0x1000u)
         return (uint32_t)read16(ea) << 16 | read16(ea + 2u);
     if (size == 2)
@@ -322,6 +377,16 @@ uint32_t wii_audio_read(uint32_t ea, uint32_t size) {
     default: break;
     }
     return mask_value(value, size);
+}
+
+bool wii_audio_ai_irq_pending(void) {
+    return (s_audio.ai_control & (AI_CTRL_AIINT | AI_CTRL_AIINTMSK)) ==
+           (AI_CTRL_AIINT | AI_CTRL_AIINTMSK);
+}
+
+bool wii_audio_dsp_irq_pending(void) {
+    const uint16_t active = DSP_CTRL_AID | DSP_CTRL_ARAM | DSP_CTRL_DSP;
+    return ((s_audio.dsp_control >> 1u) & s_audio.dsp_control & active) != 0;
 }
 
 WiiAudioStats wii_audio_stats(void) {
@@ -360,15 +425,50 @@ bool wii_audio_selftest(void) {
     wii_audio_advance(WII_AUDIO_DMA_BLOCK_FRAMES);
 
     WiiAudioStats stats = wii_audio_stats();
-    bool ok = stats.dma_blocks == 1 && stats.dma_bytes == WII_AUDIO_DMA_BLOCK_BYTES &&
-              stats.last_left == 0x1234 && stats.last_right == -2 &&
-              stats.sample_counter == 8 &&
-              (wii_audio_read(WII_AI_CONTROL, 4) & AI_CTRL_AIINT) != 0 &&
-              (wii_audio_read(WII_DSP_CONTROL, 2) & DSP_CTRL_AID) != 0 &&
-              wii_audio_read(WII_DSP_AUDIO_DMA_REMAINING, 2) == 0;
+    const uint32_t ai_control = wii_audio_read(WII_AI_CONTROL, 4);
+    const uint16_t dsp_control = (uint16_t)wii_audio_read(WII_DSP_CONTROL, 2);
+    const uint16_t dma_remaining = (uint16_t)wii_audio_read(WII_DSP_AUDIO_DMA_REMAINING, 2);
+    const bool initial_dma = stats.dma_blocks == 1 &&
+                             stats.dma_bytes == WII_AUDIO_DMA_BLOCK_BYTES &&
+                             stats.last_left == 0x1234 && stats.last_right == -2 &&
+                             stats.sample_counter == 8;
+    bool ok = initial_dma && (ai_control & AI_CTRL_AIINT) != 0 &&
+              (dsp_control & DSP_CTRL_AID) != 0 && wii_audio_ai_irq_pending() &&
+              !wii_audio_dsp_irq_pending() && dma_remaining == 0;
+    wii_audio_write(WII_DSP_CONTROL, DSP_CTRL_AID_MASK, 2);
+    const bool dsp_masked = wii_audio_dsp_irq_pending();
+    ok &= dsp_masked;
+    wii_audio_write(WII_DSP_CONTROL, DSP_CTRL_AID | DSP_CTRL_AID_MASK, 2);
+    const bool dsp_cleared = !wii_audio_dsp_irq_pending();
+    ok &= dsp_cleared;
     wii_audio_write(WII_DSP_ARAM_DMA_CNT_LO, 0x20, 2);
-    ok &= (wii_audio_read(WII_DSP_CONTROL, 2) & DSP_CTRL_ARAM) != 0 &&
-          wii_audio_read(WII_DSP_CPU_MAILBOX_HI, 2) == 0x8000u;
+    const bool aram = (wii_audio_read(WII_DSP_CONTROL, 2) & DSP_CTRL_ARAM) != 0 &&
+                      wii_audio_read(WII_DSP_MAIL_FROM_DSP_HI, 2) == 0;
+    ok &= aram;
+    wii_audio_write(WII_DSP_MAIL_TO_DSP_HI, 0x8123u, 2);
+    wii_audio_write(WII_DSP_MAIL_TO_DSP_LO, 0x4567u, 2);
+    const bool mail = wii_audio_read(WII_DSP_MAIL_TO_DSP_HI, 2) == 0x0123u &&
+                      wii_audio_read(WII_DSP_MAIL_TO_DSP_LO, 2) == 0x4567u;
+    ok &= mail;
+    wii_audio_reset();
+    wii_audio_write(WII_DSP_CONTROL, 0, 2);
+    const bool dsp_init = (wii_audio_read(WII_DSP_CONTROL, 2) & DSP_CTRL_INIT_CODE) != 0 &&
+                          wii_audio_read(WII_DSP_MAIL_FROM_DSP_HI, 2) == 0x8054u &&
+                          wii_audio_read(WII_DSP_MAIL_FROM_DSP_LO, 2) == 0x4348u &&
+                          wii_audio_read(WII_DSP_MAIL_FROM_DSP_HI, 2) == 0x0054u;
+    ok &= dsp_init;
+    wii_audio_advance_guest_cycles(DSP_INIT_CODE_CYCLES);
+    const bool dsp_ready = (wii_audio_read(WII_DSP_CONTROL, 2) & DSP_CTRL_INIT_CODE) == 0;
+    ok &= dsp_ready;
+    wii_audio_write(WII_AI_CONTROL, 0, 4);
+    wii_audio_write(WII_AI_WII_BASE + 8u, 0x12345678u, 4);
+    const bool ai_alias = wii_audio_is_mmio(WII_AI_WII_BASE) &&
+                          wii_audio_read(WII_AI_SAMPLE_COUNTER, 4) == 0x12345678u;
+    ok &= ai_alias;
+    if (!ok)
+        WHBLogPrintf("audio: selftest dma=%d ai=%08X dsp=%04X rem=%u masked=%d cleared=%d aram=%d mail=%d init=%d ready=%d alias=%d",
+                     initial_dma, ai_control, dsp_control, dma_remaining, dsp_masked,
+                     dsp_cleared, aram, mail, dsp_init, dsp_ready, ai_alias);
     wii_audio_reset();
     return ok;
 }

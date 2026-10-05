@@ -10,16 +10,17 @@
 // Wii AI and DSP audio-DMA register model.
 
 #define WII_AI_BASE                 0xCC006C00u
+#define WII_AI_WII_BASE             0xCD006C00u
 #define WII_AI_CONTROL              (WII_AI_BASE + 0x00u)
 #define WII_AI_VOLUME               (WII_AI_BASE + 0x04u)
 #define WII_AI_SAMPLE_COUNTER       (WII_AI_BASE + 0x08u)
 #define WII_AI_INTERRUPT_TIMING     (WII_AI_BASE + 0x0Cu)
 
 #define WII_DSP_BASE                0xCC005000u
-#define WII_DSP_MAILBOX_HI          (WII_DSP_BASE + 0x00u)
-#define WII_DSP_MAILBOX_LO          (WII_DSP_BASE + 0x02u)
-#define WII_DSP_CPU_MAILBOX_HI      (WII_DSP_BASE + 0x04u)
-#define WII_DSP_CPU_MAILBOX_LO      (WII_DSP_BASE + 0x06u)
+#define WII_DSP_MAIL_TO_DSP_HI      (WII_DSP_BASE + 0x00u)
+#define WII_DSP_MAIL_TO_DSP_LO      (WII_DSP_BASE + 0x02u)
+#define WII_DSP_MAIL_FROM_DSP_HI    (WII_DSP_BASE + 0x04u)
+#define WII_DSP_MAIL_FROM_DSP_LO    (WII_DSP_BASE + 0x06u)
 #define WII_DSP_CONTROL             (WII_DSP_BASE + 0x0Au)
 #define WII_DSP_ARAM_DMA_CNT_LO     (WII_DSP_BASE + 0x2Au)
 #define WII_DSP_AUDIO_DMA_START_HI  (WII_DSP_BASE + 0x30u)
@@ -47,10 +48,14 @@ void wii_audio_shutdown(void);
 void     wii_audio_write(uint32_t ea, uint32_t value, uint32_t size);
 uint32_t wii_audio_read(uint32_t ea, uint32_t size);
 
+bool wii_audio_ai_irq_pending(void);
+bool wii_audio_dsp_irq_pending(void);
+
 // Advance the devices from wall-clock time.
 void wii_audio_tick(void);
 // Advance by an exact number of 32 kHz frames.
 void wii_audio_advance(uint32_t frames);
+void wii_audio_advance_guest_cycles(uint32_t cycles);
 
 WiiAudioStats wii_audio_stats(void);
 bool wii_audio_selftest(void);
