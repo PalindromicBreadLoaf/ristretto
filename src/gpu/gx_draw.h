@@ -38,6 +38,7 @@ enum {
 
 // Write `size` bytes of an EFB copy back to guest memory at `ea`.
 typedef void (*GXGuestWrite)(void *user, uint32_t ea, const void *src, uint32_t size);
+typedef void (*GXBPNotify)(void *user, uint8_t command, uint32_t value);
 
 // Host callbacks the pipeline needs.
 typedef struct {
@@ -46,11 +47,12 @@ typedef struct {
     GX2Sampler *(*get_sampler)(void *user, uint8_t texmap);
     GXGuestRead  read_guest;
     GXGuestWrite write_guest;
+    GXBPNotify   notify_bp;
     void        *user;
 } GXDrawCallbacks;
 
-// Maximum replay operations retained for a prepared stream.
-#define GX_DRAW_MAX_RECORDS 128
+#define GX_DRAW_INITIAL_RECORDS 128
+#define GX_DRAW_MAX_RECORDS     2048
 
 // Generated shader trios retained by a draw pipeline.
 #define GX_DRAW_SHADER_CACHE_CAP 64
@@ -135,9 +137,10 @@ typedef struct {
     GXEfb efb;
     bool  live_replay;
 
-    // Draws recorded by the last prepare.
-    GXDrawRecord record[GX_DRAW_MAX_RECORDS];
+    GXDrawRecord *record;
     uint32_t     nrecords;
+    uint32_t     record_capacity;
+    bool         record_failed;
 
     bool dry_run;
 
@@ -165,6 +168,8 @@ size_t gx_draw_submit(GXDrawPipeline *p, const uint8_t *fifo, size_t len);
 uint32_t gx_draw_execute(GXDrawPipeline *p, const uint8_t *fifo, size_t len);
 
 bool gx_draw_replay(GXDrawPipeline *p);
+
+bool gx_draw_complete_frame(GXDrawPipeline *p);
 
 GXDrawShaderCacheStats gx_draw_shader_cache_stats(const GXDrawPipeline *p);
 

@@ -15,6 +15,7 @@
 #include <gx2/shaders.h>
 #include <gx2/utils.h>
 #include <gx2r/draw.h>
+#include <whb/log.h>
 
 #define GX_DRAW_DRY_MAX 256
 
@@ -91,12 +92,14 @@ static void on_bp(void *user, uint8_t command, uint32_t value) {
     gx_tev_apply_bp(&p->tev, command, value);
     refresh_tev_pixel_state(p);
     gx_texture_cache_apply_bp(&p->texture, command, value);
-    GXClearState clear;
-    if (gx_state_take_clear(&p->render, &clear) && !p->dry_run)
-        record_clear(p, &clear);
     GXCopyState copy;
     if (gx_state_take_copy(&p->render, &copy) && !p->dry_run)
         record_copy(p, &copy);
+    GXClearState clear;
+    if (gx_state_take_clear(&p->render, &clear) && !p->dry_run)
+        record_clear(p, &clear);
+    if (p->cb.notify_bp)
+        p->cb.notify_bp(p->cb.user, command, value);
 }
 
 static const uint8_t *resolve_dl(void *user, uint32_t addr, uint32_t size) {
@@ -291,10 +294,31 @@ static void release_records(GXDrawPipeline *p, bool wait_for_gpu) {
         memset(&p->record[i], 0, sizeof(p->record[i]));
     }
     p->nrecords = 0;
+    p->record_failed = false;
+}
+
+static bool reserve_record(GXDrawPipeline *p) {
+    if (p->nrecords < p->record_capacity) return true;
+    if (p->record_capacity >= GX_DRAW_MAX_RECORDS) {
+        p->record_failed = true;
+        return false;
+    }
+    uint32_t capacity = p->record_capacity ? p->record_capacity * 2u : GX_DRAW_INITIAL_RECORDS;
+    if (capacity > GX_DRAW_MAX_RECORDS) capacity = GX_DRAW_MAX_RECORDS;
+    GXDrawRecord *records = realloc(p->record, (size_t)capacity * sizeof(*records));
+    if (!records) {
+        p->record_failed = true;
+        return false;
+    }
+    memset(records + p->record_capacity, 0,
+           (size_t)(capacity - p->record_capacity) * sizeof(*records));
+    p->record = records;
+    p->record_capacity = capacity;
+    return true;
 }
 
 static void record_clear(GXDrawPipeline *p, const GXClearState *clear) {
-    if (p->nrecords >= GX_DRAW_MAX_RECORDS) return;
+    if (!reserve_record(p)) return;
     GXDrawRecord *rec = &p->record[p->nrecords++];
     memset(rec, 0, sizeof(*rec));
     rec->type = GX_DRAW_RECORD_CLEAR;
@@ -302,7 +326,7 @@ static void record_clear(GXDrawPipeline *p, const GXClearState *clear) {
 }
 
 static void record_copy(GXDrawPipeline *p, const GXCopyState *copy) {
-    if (p->nrecords >= GX_DRAW_MAX_RECORDS) return;
+    if (!reserve_record(p)) return;
     GXDrawRecord *rec = &p->record[p->nrecords++];
     memset(rec, 0, sizeof(*rec));
     rec->type = GX_DRAW_RECORD_COPY;
@@ -419,7 +443,7 @@ static void draw_primitive(GXDrawPipeline *p, GXPrimitive prim, uint8_t vat,
                            uint16_t num_vertices, const uint8_t *vertex_data,
                            uint32_t vertex_size) {
     if (num_vertices == 0) return;
-    if (!p->dry_run && p->nrecords >= GX_DRAW_MAX_RECORDS) return;
+    if (!p->dry_run && !reserve_record(p)) return;
 
     GXVertexLayout layout;
     gx_vertex_layout(&p->fifo, vat, &layout);
@@ -572,12 +596,12 @@ static void apply_state(const GXDrawRecord *rec) {
 }
 
 // Resolve the colour buffer and encode a triggered EFB copy into guest memory.
-static void replay_copy(GXDrawPipeline *p, const GXCopyState *copy) {
-    if (copy->width == 0 || copy->height == 0 || !p->cb.write_guest) return;
+static bool replay_copy(GXDrawPipeline *p, const GXCopyState *copy) {
+    if (copy->width == 0 || copy->height == 0 || !p->cb.write_guest) return false;
 
     uint32_t pitch = 0;
     const uint8_t *linear = gx_efb_resolve_color(&p->efb, &pitch);
-    if (!linear) return;
+    if (!linear) return false;
     const uint8_t *region = linear + (size_t)copy->src_y * pitch + (size_t)copy->src_x * 4u;
 
     if (copy->to_xfb) {
@@ -587,7 +611,7 @@ static void replay_copy(GXDrawPipeline *p, const GXCopyState *copy) {
         const uint32_t height = copy->scale_invert
                                     ? (uint32_t)(((uint64_t)(copy->height - 1u) * 256u) / scale + 1u)
                                     : (uint32_t)(((uint64_t)(copy->height - 1u) * scale) / 256u + 1u);
-        if (dst_stride < row_bytes || height == 0 || height > GX_EFB_HEIGHT) return;
+        if (dst_stride < row_bytes || height == 0 || height > GX_EFB_HEIGHT) return false;
         for (uint32_t y = 0; y < height; ++y) {
             uint32_t src_y = copy->scale_invert
                                  ? (uint32_t)(((uint64_t)y * scale) / 256u)
@@ -595,13 +619,13 @@ static void replay_copy(GXDrawPipeline *p, const GXCopyState *copy) {
             if (src_y >= copy->height) src_y = copy->height - 1u;
             if (!xfb_rgba_to_yuv422(region + (size_t)src_y * pitch, copy->width, 1, pitch,
                                     g_copy_scratch, row_bytes))
-                return;
+                return false;
             p->cb.write_guest(p->cb.user, copy->dst_ea + y * dst_stride,
                               g_copy_scratch, row_bytes);
         }
         gx_texture_cache_invalidate_range(&p->texture, copy->dst_ea,
                                           (height - 1u) * dst_stride + row_bytes);
-        return;
+        return true;
     }
 
     const GXCopyFormat fmt = (GXCopyFormat)copy->format;
@@ -617,34 +641,53 @@ static void replay_copy(GXDrawPipeline *p, const GXCopyState *copy) {
         if (scaled_size * 2u > sizeof(g_copy_scratch) ||
             !xfb_rgba8_box_filter_2x(region, copy->width, copy->height, pitch,
                                       g_copy_scratch, width * 4u))
-            return;
+            return false;
         region = g_copy_scratch;
         source_pitch = width * 4u;
         encoded += scaled_size;
     }
     const int size = gx_texture_encoded_size((int)width, (int)height, layout);
     if (size <= 0 || (size_t)size > sizeof(g_copy_scratch) - (size_t)(encoded - g_copy_scratch))
-        return;
+        return false;
 
     const int written = gx_texture_encode_copy(encoded, region, (int)width,
                                                (int)height, source_pitch, fmt, copy->intensity);
-    if (written <= 0) return;
+    if (written <= 0) return false;
     p->cb.write_guest(p->cb.user, copy->dst_ea, encoded, (uint32_t)written);
     gx_texture_cache_invalidate_range(&p->texture, copy->dst_ea, (uint32_t)written);
+    return true;
 }
 
 bool gx_draw_replay(GXDrawPipeline *p) {
-    if (!p || !p->live_replay || p->nrecords == 0 || !gx_efb_bind(&p->efb)) return false;
+    if (!p || !p->live_replay || p->nrecords == 0) return false;
+    if (!gx_efb_bind(&p->efb)) {
+        WHBLogPrintf("gx: EFB bind failed ready=%d records=%u", p->efb.ready, p->nrecords);
+        return false;
+    }
 
     for (uint32_t r = 0; r < p->nrecords; ++r) {
         GXDrawRecord *rec = &p->record[r];
         if (rec->type == GX_DRAW_RECORD_CLEAR) {
-            (void)gx_efb_clear(&p->efb, &rec->clear);
+            if (!gx_efb_clear(&p->efb, &rec->clear)) {
+                WHBLogPrintf("gx: EFB clear failed record=%u rect=%u,%u %ux%u",
+                             r, rec->clear.rect.x, rec->clear.rect.y,
+                             rec->clear.rect.width, rec->clear.rect.height);
+                return false;
+            }
             continue;
         }
         if (rec->type == GX_DRAW_RECORD_COPY) {
-            replay_copy(p, &rec->copy);
-            gx_efb_bind(&p->efb);
+            if (!replay_copy(p, &rec->copy)) {
+                WHBLogPrintf("gx: EFB copy failed record=%u src=%u,%u %ux%u dst=%08X stride=%u fmt=%u xfb=%d yscale=%u",
+                             r, rec->copy.src_x, rec->copy.src_y, rec->copy.width,
+                             rec->copy.height, rec->copy.dst_ea, rec->copy.dst_stride,
+                             rec->copy.format, rec->copy.to_xfb, rec->copy.y_scale);
+                return false;
+            }
+            if (!gx_efb_bind(&p->efb)) {
+                WHBLogPrintf("gx: EFB rebind failed after copy record=%u", r);
+                return false;
+            }
             continue;
         }
         const GXDrawShaderCacheEntry *entry = &p->shader_cache[rec->shader_cache_index];
@@ -686,6 +729,13 @@ bool gx_draw_replay(GXDrawPipeline *p) {
     return true;
 }
 
+bool gx_draw_complete_frame(GXDrawPipeline *p) {
+    if (!p) return false;
+    if (p->nrecords && !GX2DrawDone()) return false;
+    release_records(p, false);
+    return true;
+}
+
 static void on_primitive(void *user, GXPrimitive prim, uint8_t vat,
                          uint32_t vertex_size, uint16_t num_vertices,
                          const uint8_t *vertex_data) {
@@ -698,7 +748,14 @@ bool gx_draw_init(GXDrawPipeline *p, const GXDrawCallbacks *cb) {
     if (!p || !cb) return false;
     memset(p, 0, sizeof(*p));
     p->cb = *cb;
-    if (!gx_texture_cache_init(&p->texture, cb->read_guest, cb->user)) return false;
+    p->record = calloc(GX_DRAW_INITIAL_RECORDS, sizeof(*p->record));
+    if (!p->record) return false;
+    p->record_capacity = GX_DRAW_INITIAL_RECORDS;
+    if (!gx_texture_cache_init(&p->texture, cb->read_guest, cb->user)) {
+        free(p->record);
+        memset(p, 0, sizeof(*p));
+        return false;
+    }
     p->dry_run = true;
     gx_draw_reset_state(p);
     p->ok = true;
@@ -717,6 +774,9 @@ static void gx_draw_shutdown_impl(GXDrawPipeline *p, bool wait_for_gpu) {
     else
         gx_texture_cache_destroy_after_gpu_idle(&p->texture);
     p->ok = false;
+    free(p->record);
+    p->record = NULL;
+    p->record_capacity = 0;
 }
 
 void gx_draw_shutdown(GXDrawPipeline *p) {
@@ -828,6 +888,19 @@ int gx_draw_selftest(void) {
         gx_draw_shutdown(&p);
         return 0;
     }
+    gx_draw_reset_state(&p);
+
+    p.dry_run = false;
+    on_bp(&p, GX_BP_BLENDMODE, (1u << 3) | (1u << 4));
+    on_bp(&p, GX_BP_ZMODE, 1u << 4);
+    on_bp(&p, GX_BP_TRIGGER_EFB_COPY, 1u << 11);
+    if (p.nrecords != 2 || p.record[0].type != GX_DRAW_RECORD_COPY ||
+        p.record[1].type != GX_DRAW_RECORD_CLEAR) {
+        gx_draw_shutdown(&p);
+        return 0;
+    }
+    release_records(&p, false);
+    p.dry_run = true;
     gx_draw_reset_state(&p);
 
     const uint32_t vcd_lo = (1u << 9) | (1u << 13);  // pos Direct, col0 Direct

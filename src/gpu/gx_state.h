@@ -33,6 +33,8 @@ enum {
     GX_BP_CLEAR_GB      = 0x50,
     GX_BP_CLEAR_Z       = 0x51,
     GX_BP_TRIGGER_EFB_COPY = 0x52,
+    GX_BP_COPYFILTER0   = 0x53,
+    GX_BP_COPYFILTER1   = 0x54,
     GX_BP_SCISSOROFFSET = 0x59,
     GX_BP_ALPHACOMPARE  = 0xF3,
 };
@@ -56,6 +58,8 @@ typedef struct {
     uint32_t clear_gb;       // 0x50
     uint32_t clear_z;        // 0x51
     uint32_t copy_exec;      // 0x52
+    uint32_t copy_filter0;   // 0x53
+    uint32_t copy_filter1;   // 0x54
     uint32_t alpha_compare;  // 0xF3
     bool     clear_pending;
     bool     copy_pending;
@@ -148,10 +152,15 @@ typedef struct {
     uint32_t dst_stride;  // bytes per encoded tile row
     uint32_t y_scale;     // 8.8 source-to-XFB vertical scale
     uint8_t  format;      // GXCopyFormat realFormat
+    uint8_t  gamma;       // 0=1.0, 1=1.7, 2/3=2.2
+    uint8_t  filter[7];   // vertical copy filter coefficients
     bool     intensity;   // store luma instead of raw red for R/RA formats
     bool     to_xfb;      // YUV XFB copy rather than a texture copy
     bool     half_scale;  // 2:1 box-filtered downscale
     bool     scale_invert;
+    bool     clamp_top;
+    bool     clamp_bottom;
+    bool     from_depth;
 } GXCopyState;
 
 // Reset all tracked registers to zero.

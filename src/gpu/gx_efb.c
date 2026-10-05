@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include <gx2/context.h>
+#include <gx2/clear.h>
 #include <gx2/draw.h>
 #include <gx2/enum.h>
 #include <gx2/event.h>
@@ -200,6 +201,27 @@ bool gx_efb_clear(GXEfb *efb, const GXClearState *clear) {
     if (!efb || !clear || !gx_efb_bind(efb) || clear->rect.width == 0 ||
         clear->rect.height == 0) {
         return false;
+    }
+
+    const bool full_efb = clear->rect.x == 0 && clear->rect.y == 0 &&
+                          clear->rect.width == GX_EFB_WIDTH &&
+                          clear->rect.height == GX_EFB_HEIGHT;
+    if (full_efb) {
+        if (clear->color_enable && clear->alpha_enable && clear->depth_enable) {
+            GX2ClearBuffersEx(&efb->color, &efb->depth, clear->color[0], clear->color[1],
+                              clear->color[2], clear->color[3], clear->depth, 0,
+                              GX2_CLEAR_FLAGS_DEPTH);
+            return true;
+        }
+        if (clear->color_enable && clear->alpha_enable) {
+            GX2ClearColor(&efb->color, clear->color[0], clear->color[1], clear->color[2],
+                          clear->color[3]);
+            return true;
+        }
+        if (!clear->color_enable && !clear->alpha_enable && clear->depth_enable) {
+            GX2ClearDepthStencilEx(&efb->depth, clear->depth, 0, GX2_CLEAR_FLAGS_DEPTH);
+            return true;
+        }
     }
 
     float *position = GX2RLockBufferEx(&efb->clear_position, 0);

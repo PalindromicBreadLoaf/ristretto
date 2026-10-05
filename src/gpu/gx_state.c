@@ -80,6 +80,8 @@ void gx_state_apply_bp(GXRenderState *state, uint8_t reg, uint32_t value) {
     case GX_BP_CLEAR_AR:      state->clear_ar = value; break;
     case GX_BP_CLEAR_GB:      state->clear_gb = value; break;
     case GX_BP_CLEAR_Z:       state->clear_z = value; break;
+    case GX_BP_COPYFILTER0:   state->copy_filter0 = value; break;
+    case GX_BP_COPYFILTER1:   state->copy_filter1 = value; break;
     case GX_BP_TRIGGER_EFB_COPY:
         state->copy_exec = value;
         state->clear_pending = (value & (1u << 11)) != 0;
@@ -287,6 +289,10 @@ bool gx_state_take_clear(GXRenderState *state, GXClearState *out) {
     out->depth = (float)(state->clear_z & 0xFFFFFFu) / GX_EFB_DEPTH_MAX;
     out->color_enable = ((state->blendmode & (1u << 3)) != 0) && gx_state_efb_has_color(state);
     out->alpha_enable = ((state->blendmode & (1u << 4)) != 0) && gx_state_efb_has_alpha(state);
+    if (out->color_enable && !gx_state_efb_has_alpha(state)) {
+        out->color[3] = 1.0f;
+        out->alpha_enable = true;
+    }
     out->depth_enable = (state->zmode & (1u << 4)) != 0;
     return out->color_enable || out->alpha_enable || out->depth_enable;
 }
@@ -314,10 +320,21 @@ bool gx_state_take_copy(GXRenderState *state, GXCopyState *out) {
 
     const uint32_t tpf = (state->copy_exec >> 3) & 0xFu;
     out->format = (uint8_t)((tpf >> 1) | ((tpf & 1u) << 3));
+    out->gamma = (uint8_t)((state->copy_exec >> 7) & 3u);
+    out->filter[0] = state->copy_filter0 & 0x3Fu;
+    out->filter[1] = (state->copy_filter0 >> 6) & 0x3Fu;
+    out->filter[2] = (state->copy_filter0 >> 12) & 0x3Fu;
+    out->filter[3] = (state->copy_filter0 >> 18) & 0x3Fu;
+    out->filter[4] = state->copy_filter1 & 0x3Fu;
+    out->filter[5] = (state->copy_filter1 >> 6) & 0x3Fu;
+    out->filter[6] = (state->copy_filter1 >> 12) & 0x3Fu;
     out->half_scale = (state->copy_exec >> 9) & 1u;
     out->scale_invert = (state->copy_exec >> 10) & 1u;
     out->to_xfb = (state->copy_exec >> 14) & 1u;
-    out->intensity = (state->copy_exec >> 15) & 1u;
+    out->intensity = ((state->copy_exec >> 15) & 1u) && ((state->copy_exec >> 16) & 1u);
+    out->clamp_top = state->copy_exec & 1u;
+    out->clamp_bottom = (state->copy_exec >> 1) & 1u;
+    out->from_depth = gx_state_efb_format(state) == GX_EFB_Z24;
     return out->width != 0 && out->height != 0;
 }
 
@@ -459,7 +476,8 @@ int gx_state_selftest(void) {
 
     // realFormat 8 with intensity + copy-to-xfb + half scale.
     gx_state_apply_bp(&st, GX_BP_TRIGGER_EFB_COPY,
-                      (0x1u << 3) | (1u << 9) | (1u << 10) | (1u << 14) | (1u << 15));
+                      (0x1u << 3) | (1u << 9) | (1u << 10) | (1u << 14) | (1u << 15) |
+                      (1u << 16));
     if (!gx_state_take_copy(&st, &copy) || copy.format != 0x8 || !copy.intensity ||
         !copy.to_xfb || !copy.half_scale || !copy.scale_invert)
         return 0;
