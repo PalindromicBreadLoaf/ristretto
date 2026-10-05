@@ -4,6 +4,7 @@
 #include "cpu/ppc_interp.h"
 #include "cpu/ppc_decode.h"
 #include "mem/wii_memory.h"
+#include "mem/wii_mmio.h"
 
 #include <coreinit/time.h>
 #include <whb/log.h>
@@ -36,6 +37,31 @@
 #define PPC_SPR_HID4  1011u
 
 #define WII_TIMEBASE_HZ 60750000u
+
+static uint64_t guest_read(uint32_t ea, uint32_t size) {
+    if (wii_ea_is_mmio(ea))
+        return wii_mmio_read(ea, size);
+    switch (size) {
+    case 1: return wii_read_u8(ea);
+    case 2: return wii_read_u16(ea);
+    case 8: return wii_read_u64(ea);
+    default: return wii_read_u32(ea);
+    }
+}
+
+static void guest_write(uint32_t ea, uint64_t value, uint32_t size) {
+    if (wii_ea_is_mmio(ea)) {
+        wii_mmio_write(ea, value, size);
+        return;
+    }
+    switch (size) {
+    case 1: wii_write_u8(ea, (uint8_t)value); break;
+    case 2: wii_write_u16(ea, (uint16_t)value); break;
+    case 4: wii_write_u32(ea, (uint32_t)value); break;
+    case 8: wii_write_u64(ea, value); break;
+    default: break;
+    }
+}
 
 static void set_cr_field(PpcContext *c, int field, uint8_t val4) {
     int shift = (7 - field) * 4;
@@ -432,6 +458,16 @@ static bool exec_system(PpcContext *c, const PpcInst *in, uint32_t *next) {
         return true;
     }
 
+    if (in->xo == 1014) { // dcbz / dcbz_l
+        uint32_t ea = ((in->ra == 0) ? 0 : c->gpr[in->ra]) + c->gpr[in->rb];
+        ea &= ~31u;
+        if ((ea & WII_FASTMEM_MASK) < WII_DCBZ_LOW_CACHE_SIZE)
+            return true;
+        for (uint32_t i = 0; i < 32; ++i)
+            wii_write_u8(ea + i, 0);
+        return true;
+    }
+
     if (in->primary != 31)
         return false;
 
@@ -470,13 +506,6 @@ static bool exec_system(PpcContext *c, const PpcInst *in, uint32_t *next) {
     case 758:  // dcba
     case 982:  // icbi
         return true;
-    case 1014: { // dcbz
-        uint32_t ea = ((in->ra == 0) ? 0 : c->gpr[in->ra]) + c->gpr[in->rb];
-        ea &= ~31u;
-        for (uint32_t i = 0; i < 32; ++i)
-            wii_write_u8(ea + i, 0);
-        return true;
-    }
     default:
         return false;
     }
@@ -522,12 +551,25 @@ static bool exec_mem(PpcContext *c, const PpcInst *in) {
 
     if (in->primary == 46) {  // lmw
         for (uint32_t r = in->rd; r < 32; ++r)
-            c->gpr[r] = wii_read_u32(ea + (r - in->rd) * 4u);
+            c->gpr[r] = (uint32_t)guest_read(ea + (r - in->rd) * 4u, 4);
         return true;
     }
     if (in->primary == 47) {  // stmw
         for (uint32_t r = in->rd; r < 32; ++r)
-            wii_write_u32(ea + (r - in->rd) * 4u, c->gpr[r]);
+            guest_write(ea + (r - in->rd) * 4u, c->gpr[r], 4);
+        return true;
+    }
+
+    if (in->mem_byterev) {
+        if (in->class == PPC_CLASS_LOAD) {
+            c->gpr[in->rd] = in->mem_size == 2
+                            ? __builtin_bswap16((uint16_t)guest_read(ea, 2))
+                            : __builtin_bswap32((uint32_t)guest_read(ea, 4));
+        } else if (in->mem_size == 2) {
+            guest_write(ea, __builtin_bswap16((uint16_t)c->gpr[in->rd]), 2);
+        } else {
+            guest_write(ea, __builtin_bswap32(c->gpr[in->rd]), 4);
+        }
         return true;
     }
 
@@ -537,9 +579,9 @@ static bool exec_mem(PpcContext *c, const PpcInst *in) {
     if (in->class == PPC_CLASS_LOAD) {
         if (in->is_fp_mem) {
             if (in->mem_size == 8) {
-                c->fpr[in->rd].u = wii_read_u64(ea);
+                c->fpr[in->rd].u = guest_read(ea, 8);
             } else {
-                uint32_t bits = wii_read_u32(ea);
+                uint32_t bits = (uint32_t)guest_read(ea, 4);
                 float f; memcpy(&f, &bits, 4);
                 c->fpr[in->rd].d = (double)f;
                 c->ps1[in->rd] = (double)f;
@@ -547,27 +589,27 @@ static bool exec_mem(PpcContext *c, const PpcInst *in) {
         } else {
             uint32_t v;
             switch (in->mem_size) {
-            case 1: v = wii_read_u8(ea); break;
-            case 2: v = sign ? (uint32_t)(int32_t)(int16_t)wii_read_u16(ea)
-                             : wii_read_u16(ea); break;
-            default: v = wii_read_u32(ea); break;
+            case 1: v = (uint32_t)guest_read(ea, 1); break;
+            case 2: v = sign ? (uint32_t)(int32_t)(int16_t)guest_read(ea, 2)
+                             : (uint32_t)guest_read(ea, 2); break;
+            default: v = (uint32_t)guest_read(ea, 4); break;
             }
             c->gpr[in->rd] = v;
         }
     } else {  // STORE
         if (in->is_fp_mem) {
             if (in->mem_size == 8) {
-                wii_write_u64(ea, c->fpr[in->rd].u);
+                guest_write(ea, c->fpr[in->rd].u, 8);
             } else {
                 float f = (float)c->fpr[in->rd].d;
                 uint32_t bits; memcpy(&bits, &f, 4);
-                wii_write_u32(ea, bits);
+                guest_write(ea, bits, 4);
             }
         } else {
             switch (in->mem_size) {
-            case 1: wii_write_u8(ea, (uint8_t)c->gpr[in->rd]); break;
-            case 2: wii_write_u16(ea, (uint16_t)c->gpr[in->rd]); break;
-            default: wii_write_u32(ea, c->gpr[in->rd]); break;
+            case 1: guest_write(ea, c->gpr[in->rd], 1); break;
+            case 2: guest_write(ea, c->gpr[in->rd], 2); break;
+            default: guest_write(ea, c->gpr[in->rd], 4); break;
             }
         }
     }
@@ -588,7 +630,7 @@ static float ps_quant_scale(uint8_t scale) {
 }
 
 static float ps_load_float(uint32_t ea) {
-    uint32_t bits = wii_read_u32(ea);
+    uint32_t bits = (uint32_t)guest_read(ea, 4);
     float value;
     memcpy(&value, &bits, sizeof value);
     return value;
@@ -598,17 +640,17 @@ static void ps_store_float(uint32_t ea, double value) {
     float single = (float)value;
     uint32_t bits;
     memcpy(&bits, &single, sizeof bits);
-    wii_write_u32(ea, bits);
+    guest_write(ea, bits, 4);
 }
 
 static double ps_load_quantized(uint32_t ea, uint8_t type, uint8_t scale) {
     float factor = ps_dequant_scale(scale);
     switch (type) {
     case 0: return ps_load_float(ea);
-    case 4: return (double)((float)wii_read_u8(ea) * factor);
-    case 5: return (double)((float)wii_read_u16(ea) * factor);
-    case 6: return (double)((float)(int8_t)wii_read_u8(ea) * factor);
-    case 7: return (double)((float)(int16_t)wii_read_u16(ea) * factor);
+    case 4: return (double)((float)guest_read(ea, 1) * factor);
+    case 5: return (double)((float)guest_read(ea, 2) * factor);
+    case 6: return (double)((float)(int8_t)guest_read(ea, 1) * factor);
+    case 7: return (double)((float)(int16_t)guest_read(ea, 2) * factor);
     default: return 0.0;
     }
 }
@@ -627,22 +669,22 @@ static void ps_store_quantized(uint32_t ea, uint8_t type, uint8_t scale, double 
     switch (type) {
     case 4: {
         uint8_t v = scaled <= 0.0f ? 0u : scaled >= UCHAR_MAX ? UCHAR_MAX : (uint8_t)scaled;
-        wii_write_u8(ea, v);
+        guest_write(ea, v, 1);
         break;
     }
     case 5: {
         uint16_t v = scaled <= 0.0f ? 0u : scaled >= USHRT_MAX ? USHRT_MAX : (uint16_t)scaled;
-        wii_write_u16(ea, v);
+        guest_write(ea, v, 2);
         break;
     }
     case 6: {
         int8_t v = scaled <= SCHAR_MIN ? SCHAR_MIN : scaled >= SCHAR_MAX ? SCHAR_MAX : (int8_t)scaled;
-        wii_write_u8(ea, (uint8_t)v);
+        guest_write(ea, (uint8_t)v, 1);
         break;
     }
     case 7: {
         int16_t v = scaled <= SHRT_MIN ? SHRT_MIN : scaled >= SHRT_MAX ? SHRT_MAX : (int16_t)scaled;
-        wii_write_u16(ea, (uint16_t)v);
+        guest_write(ea, (uint16_t)v, 2);
         break;
     }
     default:
@@ -756,6 +798,51 @@ static uint32_t eval_branch(PpcContext *c, const PpcInst *in, bool *taken) {
     }
 }
 
+PpcInterpResult ppc_interp_step(PpcContext *ctx, uint32_t word) {
+    PpcInst in;
+    if (!ppc_decode(word, &in))
+        return PPC_INTERP_ILLEGAL;
+
+    bool ok = true;
+    uint32_t next = ctx->pc + 4;
+
+    switch (in.class) {
+    case PPC_CLASS_BRANCH: {
+        uint32_t link = ctx->pc + 4;
+        bool taken;
+        next = eval_branch(ctx, &in, &taken);
+        if (in.branch_link)
+            ctx->lr = link;
+        break;
+    }
+    case PPC_CLASS_LOAD:
+    case PPC_CLASS_STORE:
+        ok = exec_mem(ctx, &in);
+        break;
+    case PPC_CLASS_FP:
+        ok = exec_fp(ctx, &in);
+        break;
+    case PPC_CLASS_PS:
+        ok = exec_ps(ctx, &in);
+        break;
+    case PPC_CLASS_ALU:
+        ok = (in.primary == 31) ? exec_integer_x(ctx, &in)
+                                : exec_integer_d(ctx, &in);
+        break;
+    case PPC_CLASS_SYSTEM:
+        ok = exec_system(ctx, &in, &next);
+        break;
+    default:
+        ok = false;
+        break;
+    }
+
+    if (!ok)
+        return PPC_INTERP_ILLEGAL;
+    ctx->pc = next;
+    return PPC_INTERP_STOP;
+}
+
 PpcInterpResult ppc_interp_run(PpcContext *ctx, uint32_t stop_pc,
                                uint32_t max_insts, uint32_t *executed) {
     uint32_t n = 0;
@@ -764,52 +851,9 @@ PpcInterpResult ppc_interp_run(PpcContext *ctx, uint32_t stop_pc,
     for (; n < max_insts; ++n) {
         if (ctx->pc == stop_pc)
             break;
-
-        PpcInst in;
-        if (!ppc_decode(wii_read_u32(ctx->pc), &in)) {
-            res = PPC_INTERP_ILLEGAL;
+        res = ppc_interp_step(ctx, wii_read_u32(ctx->pc));
+        if (res == PPC_INTERP_ILLEGAL)
             break;
-        }
-
-        bool ok = true;
-        uint32_t next = ctx->pc + 4;
-
-        switch (in.class) {
-        case PPC_CLASS_BRANCH: {
-            uint32_t link = ctx->pc + 4;
-            bool taken;
-            next = eval_branch(ctx, &in, &taken);
-            if (in.branch_link)
-                ctx->lr = link;
-            break;
-        }
-        case PPC_CLASS_LOAD:
-        case PPC_CLASS_STORE:
-            ok = exec_mem(ctx, &in);
-            break;
-        case PPC_CLASS_FP:
-            ok = exec_fp(ctx, &in);
-            break;
-        case PPC_CLASS_PS:
-            ok = exec_ps(ctx, &in);
-            break;
-        case PPC_CLASS_ALU:
-            ok = (in.primary == 31) ? exec_integer_x(ctx, &in)
-                                    : exec_integer_d(ctx, &in);
-            break;
-        case PPC_CLASS_SYSTEM:
-            ok = exec_system(ctx, &in, &next);
-            break;
-        default:
-            ok = false;
-            break;
-        }
-
-        if (!ok) {
-            res = PPC_INTERP_ILLEGAL;
-            break;
-        }
-        ctx->pc = next;
     }
 
     if (n == max_insts && ctx->pc != stop_pc)
@@ -994,6 +1038,7 @@ bool ppc_interp_selftest(void) {
     static const uint32_t cache_code[] = {
         0x7C0018AC,  // dcbf 0,r3
         0x7C001FEC,  // dcbz 0,r3
+        0x10061FEC,  // dcbz_l r6,r3
     };
     for (size_t i = 0; i < sizeof cache_code / sizeof cache_code[0]; ++i)
         wii_write_u32(system_ea + (uint32_t)i * 4, cache_code[i]);
@@ -1003,6 +1048,19 @@ bool ppc_interp_selftest(void) {
     if (ppc_interp_run(&ctx, system_ea + sizeof cache_code, 8, &executed) !=
         PPC_INTERP_STOP || wii_read_u32(cache_ea) != 0 || wii_read_u32(cache_ea + 4u) != 0) {
         WHBLogPrint("ppc_interp: cache maintenance failed");
+        return false;
+    }
+
+    const uint32_t low_dcbz_ea = 0x80000900u;
+    wii_write_u32(low_dcbz_ea, 0x4C000064u);
+    for (size_t i = 0; i < 2; ++i)
+        wii_write_u32(system_ea + (uint32_t)i * 4u, cache_code[i + 1]);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.pc = system_ea;
+    ctx.gpr[3] = low_dcbz_ea;
+    if (ppc_interp_run(&ctx, system_ea + 8u, 8, &executed) != PPC_INTERP_STOP ||
+        wii_read_u32(low_dcbz_ea) != 0x4C000064u) {
+        WHBLogPrint("ppc_interp: dcbz cleared low cache-init memory");
         return false;
     }
 

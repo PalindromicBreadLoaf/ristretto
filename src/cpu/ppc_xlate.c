@@ -44,9 +44,10 @@ _Static_assert(offsetof(PpcContext, ctr) == 396, "ctr at 396");
 #define REG_SCRATCH 31
 
 #define PPC_MSR_EE               0x00008000u
+#define PPC_MSR_PR               0x00004000u
 #define PPC_EXTERNAL_VECTOR      0x80000500u
+#define PPC_PROGRAM_VECTOR       0x80000700u
 #define PPC_DECREMENTER_VECTOR   0x80000900u
-#define VI_FIELD_BLOCK_INTERVAL  2048u
 
 // Host non-volatile state saved across a block.
 // r13..r31 and f14..f31 are the EABI non-volatiles
@@ -183,7 +184,7 @@ static bool cache_noop(const PpcInst *in) {
     if (in->primary != 31)
         return false;
     switch (in->xo) {
-    case 54: case 86: case 246: case 278: case 470: case 758: case 982:
+    case 54: case 86: case 246: case 278: case 470: case 758:
         return true;
     default:
         return false;
@@ -219,6 +220,20 @@ static bool emit_mem(const PpcInst *in) {
     return ok;
 }
 
+static bool emit_dcbz(const PpcInst *in) {
+    if (gpr_reserved(in->ra) || gpr_reserved(in->rb))
+        return false;
+
+    bool ok = true;
+    if (in->ra == 0)
+        ok &= emit(op_mr(REG_SCRATCH, in->rb));
+    else
+        ok &= emit(enc_x(31, REG_SCRATCH, in->ra, in->rb, 266));  // add scratch, rA, rB
+    ok &= emit(OP_MASK_ALIAS);
+    ok &= emit(enc_x(31, 0, REG_WINDOW, REG_SCRATCH, 1014));      // dcbz window, scratch
+    return ok;
+}
+
 static PpcXlateResult emit_block(const uint32_t *guest, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
         PpcInst in;
@@ -242,8 +257,12 @@ static PpcXlateResult emit_block(const uint32_t *guest, uint32_t count) {
                 return PPC_XLATE_UNSUPPORTED;
             break;
         case PPC_CLASS_SYSTEM:
-            if (!cache_noop(&in))
+            if (in.xo == 1014) {
+                if (!emit_dcbz(&in))
+                    return PPC_XLATE_UNSUPPORTED;
+            } else if (!cache_noop(&in)) {
                 return PPC_XLATE_UNSUPPORTED;
+            }
             break;
         default:
             return PPC_XLATE_UNSUPPORTED;   // branch / system / paired-single
@@ -341,6 +360,7 @@ PpcXlateResult ppc_xlate_run_block(PpcContext *ctx, uint32_t guest_pc,
 
 // Block cache + dispatcher
 #define MAX_BLOCK_INSTS 256u
+#define XCACHE_SNAPSHOT_WORDS 32u
 
 typedef enum {
     TERM_INTERP,       // branch / system / an op the emitter can't handle
@@ -356,23 +376,62 @@ typedef struct {
     uint32_t term_pc;       // guest PC of the terminator
     TermKind term_kind;
     PpcInst  term;          // decoded terminator
+    uint32_t exec_count;    // executions this slice
+    uint8_t  source_count;
+    uint32_t source[XCACHE_SNAPSHOT_WORDS];
 } XBlock;
 
 #define XCACHE_CAP 4096u
 static XBlock   s_cache[XCACHE_CAP];
 static uint32_t s_codegen_bump;
+static PpcContext *s_cache_ctx;
+static uint32_t s_code_mutation_logs;
 
 void ppc_xlate_invalidate_cache(void) {
     memset(s_cache, 0, sizeof s_cache);
     s_codegen_bump = 0;
+    s_code_mutation_logs = 0;
 }
 
 // Session parameters and results
 static PpcContext   *s_ctx;
 static uint32_t      s_entry, s_stop, s_max_blocks;
 static bool          s_run_to_gx;
+static bool          s_large_count_logged;
 static PpcXlateSession s_session;
 static PpcXlateResult  s_session_status;
+static uint32_t s_external_irq_logs;
+
+static void log_guest_words(const char *label, uint32_t ea, uint32_t count) {
+    for (uint32_t i = 0; i < count; i += 4u) {
+        WHBLogPrintf("guest: %s @0x%08X %08X %08X %08X %08X", label, ea + i * 4u,
+                     wii_read_u32(ea + i * 4u), wii_read_u32(ea + (i + 1u) * 4u),
+                     wii_read_u32(ea + (i + 2u) * 4u), wii_read_u32(ea + (i + 3u) * 4u));
+    }
+}
+
+static void log_large_counted_loop(const XBlock *b, const PpcContext *c) {
+    WHBLogPrintf("guest: oversized counted loop pc=%08X term=%08X word=%08X ctr=%08X lr=%08X sp=%08X cr=%08X xer=%08X",
+                 b->start_pc, b->term_pc, b->term.raw, c->ctr, c->lr, c->gpr[1], c->cr, c->xer);
+    for (uint32_t r = 0; r < 32u; r += 4u) {
+        WHBLogPrintf("guest: loop gpr%u-%u %08X %08X %08X %08X", r, r + 3u,
+                     c->gpr[r], c->gpr[r + 1u], c->gpr[r + 2u], c->gpr[r + 3u]);
+    }
+    log_guest_words("loop setup", b->start_pc - 0x80u, 32u);
+
+    uint32_t sp = c->gpr[1];
+    for (uint32_t frame = 0; frame < 8u; ++frame) {
+        if (!wii_mem_range(sp, 8u))
+            break;
+        uint32_t previous = wii_read_u32(sp);
+        uint32_t saved_lr = wii_mem_range(previous, 8u) ? wii_read_u32(previous + 4u) : 0;
+        WHBLogPrintf("guest: loop frame[%u] sp=%08X previous=%08X saved-lr=%08X",
+                     frame, sp, previous, saved_lr);
+        if (previous <= sp || previous - sp > 0x100000u)
+            break;
+        sp = previous;
+    }
+}
 
 static bool take_external_interrupt(PpcContext *c, uint32_t *pc) {
     if (!(c->msr & PPC_MSR_EE) || !wii_mmio_irq_pending())
@@ -381,6 +440,11 @@ static bool take_external_interrupt(PpcContext *c, uint32_t *pc) {
     if (wii_read_u32(PPC_EXTERNAL_VECTOR) == 0)
         return false;
 
+    if (s_external_irq_logs < 8u) {
+        WHBLogPrintf("guest: external irq pc=0x%08X cause=0x%08X mask=0x%08X",
+                     *pc, wii_mmio_irq_cause(), wii_mmio_read(WII_MMIO_PI_INTMR, 4));
+        ++s_external_irq_logs;
+    }
     c->srr0 = *pc;
     c->srr1 = c->msr;
     c->msr &= ~PPC_MSR_EE;
@@ -392,6 +456,8 @@ static bool take_external_interrupt(PpcContext *c, uint32_t *pc) {
 static bool take_decrementer_interrupt(PpcContext *c, uint32_t *pc) {
     if (!(c->msr & PPC_MSR_EE) || !ppc_decrementer_pending(c))
         return false;
+    if (wii_read_u32(PPC_DECREMENTER_VECTOR) == 0)
+        return false;
 
     ppc_decrementer_acknowledge_exception(c);
     c->srr0 = *pc;
@@ -402,12 +468,47 @@ static bool take_decrementer_interrupt(PpcContext *c, uint32_t *pc) {
     return true;
 }
 
+static bool take_program_exception(PpcContext *c, uint32_t fault_pc, uint32_t *pc) {
+    if (wii_read_u32(PPC_PROGRAM_VECTOR) == 0)
+        return false;
+
+    c->srr0 = fault_pc;
+    c->srr1 = c->msr;
+    c->msr &= ~(PPC_MSR_EE | PPC_MSR_PR);
+    c->pc = PPC_PROGRAM_VECTOR;
+    *pc = PPC_PROGRAM_VECTOR;
+    WHBLogPrintf("guest: program exception pc=0x%08X word=0x%08X vector=0x%08X",
+                 fault_pc, wii_read_u32(fault_pc), PPC_PROGRAM_VECTOR);
+    return true;
+}
+
 static XBlock *cache_find(uint32_t pc) {
     uint32_t i = (pc >> 2) % XCACHE_CAP;
     for (uint32_t n = 0; n < XCACHE_CAP; ++n) {
         XBlock *b = &s_cache[i];
         if (!b->used) return NULL;
-        if (b->start_pc == pc) return b;
+        if (b->start_pc == pc) {
+            uint32_t changed = XCACHE_SNAPSHOT_WORDS;
+            for (uint32_t w = 0; w < b->source_count; ++w) {
+                if (wii_read_u32(pc + w * 4u) != b->source[w]) {
+                    changed = w;
+                    break;
+                }
+            }
+            if (changed != XCACHE_SNAPSHOT_WORDS && s_code_mutation_logs < 2u) {
+                WHBLogPrintf("guest: cached code modified @0x%08X +%u r3=%08X r4=%08X ctr=%08X",
+                             pc, changed * 4u, s_ctx->gpr[3], s_ctx->gpr[4], s_ctx->ctr);
+                for (uint32_t w = 0; w < b->source_count; w += 4u) {
+                    WHBLogPrintf("guest: cached old @0x%08X %08X %08X %08X %08X new %08X %08X %08X %08X",
+                                 pc + w * 4u, b->source[w], b->source[w + 1u],
+                                 b->source[w + 2u], b->source[w + 3u],
+                                 wii_read_u32(pc + w * 4u), wii_read_u32(pc + (w + 1u) * 4u),
+                                 wii_read_u32(pc + (w + 2u) * 4u), wii_read_u32(pc + (w + 3u) * 4u));
+                }
+                ++s_code_mutation_logs;
+            }
+            return b;
+        }
         i = (i + 1) % XCACHE_CAP;
     }
     return NULL;
@@ -420,6 +521,7 @@ static XBlock *cache_alloc(uint32_t pc) {
         if (!b->used) {
             b->used = true;
             b->start_pc = pc;
+            b->exec_count = 0;
             return b;
         }
         i = (i + 1) % XCACHE_CAP;
@@ -517,7 +619,10 @@ static bool emit_body(uint32_t start_pc, uint32_t *guest_count,
             if (!emit_mem(&in)) {   // indexed or reserved register
                 *tk = TERM_INTERP; *term_pc = pc; *term = in; *guest_count = i; return true;
             }
-            if (in.class == PPC_CLASS_LOAD && !in.is_fp_mem) { known[in.rd] = false; maybe_mmio[in.rd] = false; }
+            if (in.class == PPC_CLASS_LOAD && !in.is_fp_mem) {
+                known[in.rd] = false;
+                maybe_mmio[in.rd] = in.mem_size == 4;
+            }
             if (in.mem_update) { known[in.ra] = false; maybe_mmio[in.ra] = false; }
             break;
         }
@@ -553,6 +658,9 @@ static void service_mmio(PpcContext *c, const PpcInst *in) {
                 float f = (float)c->fpr[in->rd].d;
                 uint32_t bits; memcpy(&bits, &f, 4); val = bits;
             }
+        } else if (in->mem_byterev) {
+            val = size == 2 ? __builtin_bswap16((uint16_t)c->gpr[in->rd])
+                            : __builtin_bswap32(c->gpr[in->rd]);
         } else {
             val = c->gpr[in->rd];
         }
@@ -564,6 +672,9 @@ static void service_mmio(PpcContext *c, const PpcInst *in) {
         if (in->is_fp_mem) {
             if (size == 8) c->fpr[in->rd].u = (uint64_t)v << 32;
             else { float f; uint32_t bits = v; memcpy(&f, &bits, 4); c->fpr[in->rd].d = (double)f; }
+        } else if (in->mem_byterev) {
+            c->gpr[in->rd] = size == 2 ? __builtin_bswap16((uint16_t)v)
+                                       : __builtin_bswap32(v);
         } else {
             if (size == 1) {
                 v &= 0xFF;
@@ -591,6 +702,7 @@ static bool service_mmio_run(PpcContext *c) {
         if (!wii_ea_is_mmio(mem_ea(c, &in)))
             return false;
         service_mmio(c, &in);
+        wii_audio_advance_guest_cycles(1);
         c->pc += 4;
         if (s_run_to_gx && s_session.first_gx_write_ea != 0)
             return true;
@@ -603,14 +715,20 @@ static XBlock *get_block(uint32_t pc) {
     if (b) { s_session.cache_hits++; return b; }
     s_session.cache_misses++;
 
-    b = cache_alloc(pc);
-    if (!b) { s_session_status = PPC_XLATE_ERROR; return NULL; }
-
     s_len = 0;
     if (!emit_prologue((uint32_t)(uintptr_t)s_ctx)) { s_session_status = PPC_XLATE_ERROR; return NULL; }
     TermKind tk; uint32_t tpc, gcount; PpcInst term;
     if (!emit_body(pc, &gcount, &tk, &tpc, &term))  { s_session_status = PPC_XLATE_ERROR; return NULL; }
     if (!emit_epilogue((uint32_t)(uintptr_t)s_ctx)) { s_session_status = PPC_XLATE_ERROR; return NULL; }
+
+    if (s_codegen_bump + s_len * 4 > s_area_size)
+        ppc_xlate_invalidate_cache();
+    b = cache_alloc(pc);
+    if (!b) {
+        ppc_xlate_invalidate_cache();
+        b = cache_alloc(pc);
+        if (!b) { s_session_status = PPC_XLATE_ERROR; return NULL; }
+    }
 
     uint32_t off = s_codegen_bump;
     if (off + s_len * 4 > s_area_size) { s_session_status = PPC_XLATE_UNAVAILABLE; return NULL; }
@@ -624,6 +742,12 @@ static XBlock *get_block(uint32_t pc) {
     b->term_kind = tk;
     b->term_pc = tpc;
     b->term = term;
+    uint32_t source_count = gcount + 1u;
+    if (source_count > XCACHE_SNAPSHOT_WORDS)
+        source_count = XCACHE_SNAPSHOT_WORDS;
+    b->source_count = (uint8_t)source_count;
+    for (uint32_t i = 0; i < b->source_count; ++i)
+        b->source[i] = wii_read_u32(pc + i * 4u);
     return b;
 }
 
@@ -639,6 +763,8 @@ static void record_transfer(const XBlock *b, const PpcContext *c) {
             s->last_transfer_pc = b->term_pc;
             s->last_transfer_word = b->term.raw;
             s->last_transfer_target = c->pc;
+            s->last_transfer_start = b->start_pc;
+            s->last_transfer_count = b->guest_count;
             return;
         }
     }
@@ -659,15 +785,21 @@ static void record_transfer(const XBlock *b, const PpcContext *c) {
     s->last_transfer_pc = b->term_pc;
     s->last_transfer_word = b->term.raw;
     s->last_transfer_target = c->pc;
+    s->last_transfer_start = b->start_pc;
+    s->last_transfer_count = b->guest_count;
 }
 
 static void session_run(void) {
     OSGetCodegenVirtAddrRange(&s_area, &s_area_size);
     if (!s_area || !wii_mem_fastmem_window()) { s_session_status = PPC_XLATE_UNAVAILABLE; return; }
 
-    memset(s_cache, 0, sizeof s_cache);
+    if (s_cache_ctx != s_ctx) {
+        ppc_xlate_invalidate_cache();
+        s_cache_ctx = s_ctx;
+    }
+    for (uint32_t i = 0; i < XCACHE_CAP; ++i)
+        s_cache[i].exec_count = 0;
     memset(&s_session, 0, sizeof s_session);
-    s_codegen_bump = 0;
     s_session.stop = PPC_XSTOP_BUDGET;
     s_session_status = PPC_XLATE_OK;
     PpcContext *c = s_ctx;
@@ -680,19 +812,30 @@ static void session_run(void) {
             return;
         }
 
-        if (s_session.blocks_run && (s_session.blocks_run % VI_FIELD_BLOCK_INTERVAL) == 0)
-            wii_vi_tick_vblank();
+        ios_ipc_update();
         if (!take_external_interrupt(c, &pc))
             take_decrementer_interrupt(c, &pc);
 
         XBlock *b = get_block(pc);
         if (!b) return;
 
+        if (!s_large_count_logged && b->term.class == PPC_CLASS_BRANCH &&
+            b->term.branch_cond && !(b->term.branch_bo & 0x04u) &&
+            c->ctr >= 0x10000000u) {
+            s_large_count_logged = true;
+            log_large_counted_loop(b, c);
+        }
+
         void (*fn)(void) = (void (*)(void))(uintptr_t)((uint8_t *)s_area + b->code_off);
         BOOL irq = OSDisableInterrupts();
         fn();
         OSRestoreInterrupts(irq);
+        wii_audio_advance_guest_cycles(b->guest_count);
         s_session.blocks_run++;
+        if (++b->exec_count > s_session.hot_block_count) {
+            s_session.hot_block_count = b->exec_count;
+            s_session.hot_block_pc = b->start_pc;
+        }
 
         switch (b->term_kind) {
         case TERM_FALLTHROUGH:
@@ -718,9 +861,10 @@ static void session_run(void) {
             break;
         case TERM_INTERP: {
             c->pc = b->term_pc;
-            uint32_t nostop = b->term_pc + 2;
-            uint32_t ex = 0;
-            if (ppc_interp_run(c, nostop, 1, &ex) == PPC_INTERP_ILLEGAL || ex == 0) {
+            wii_audio_advance_guest_cycles(1);
+            if (ppc_interp_step(c, b->term.raw) == PPC_INTERP_ILLEGAL) {
+                if (take_program_exception(c, b->term_pc, &pc))
+                    continue;
                 PpcInst fi;
                 if (!ppc_decode(wii_read_u32(b->term_pc), &fi)) fi.class = PPC_CLASS_ILLEGAL;
                 s_session.stop = PPC_XSTOP_FAULT;
@@ -732,6 +876,8 @@ static void session_run(void) {
             if (b->term.class == PPC_CLASS_BRANCH || b->term.writes_pc) {
                 record_transfer(b, c);
             }
+            if (b->term.primary == 31 && b->term.xo == 982)
+                ppc_xlate_invalidate_cache();
             pc = c->pc;
             break;
         }
@@ -926,6 +1072,38 @@ bool ppc_xlate_memblock_selftest(void) {
                      r, update_got.gpr[3], update_got.gpr[5]);
         return false;
     }
+
+    const uint32_t dcbz_ea = 0x90002040u;
+    for (uint32_t o = 0; o < 32u; o += 4u)
+        wii_write_u32(dcbz_ea + o, 0xA5A5A5A5u);
+    static const uint32_t dcbz_block[] = {
+        0x7C001FEC,  // dcbz 0,r3
+        0x10061FEC,  // dcbz_l r6,r3
+    };
+    const uint32_t dcbz_pc = 0x80005200u;
+    wii_write_u32(dcbz_pc, dcbz_block[0]);
+    PpcContext dz; memset(&dz, 0, sizeof dz);
+    dz.gpr[3] = dcbz_ea;
+    dz.gpr[0] = 0x12345678u;
+    dz.gpr[12] = 0x9ABCDEF0u;
+    dz.cr = 0xA5A5A5A5u;
+    if (ppc_xlate_run_block(&dz, dcbz_pc, dcbz_block,
+                            sizeof dcbz_block / sizeof dcbz_block[0]) != PPC_XLATE_OK) {
+        WHBLogPrint("cpu_xlate: dcbz block build/run failed");
+        return false;
+    }
+    for (uint32_t o = 0; o < 32u; o += 4u) {
+        if (wii_read_u32(dcbz_ea + o) != 0) {
+            WHBLogPrintf("cpu_xlate: dcbz did not zero +%u", o);
+            return false;
+        }
+    }
+
+    if (dz.gpr[0] != 0x12345678u || dz.gpr[12] != 0x9ABCDEF0u || dz.cr != 0xA5A5A5A5u) {
+        WHBLogPrintf("cpu_xlate: dcbz clobbered r0=%08X r12=%08X cr=%08X",
+                     dz.gpr[0], dz.gpr[12], dz.cr);
+        return false;
+    }
     return true;
 }
 
@@ -973,18 +1151,49 @@ bool ppc_xlate_branch_selftest(void) {
 
 bool ppc_xlate_interrupt_selftest(void) {
     wii_mmio_reset();
+    wii_write_u32(PPC_PROGRAM_VECTOR, 0x4E800020u);
+    PpcContext c;
+    memset(&c, 0, sizeof c);
+    c.msr = PPC_MSR_EE | PPC_MSR_PR | 0x00002000u;
+    uint32_t pc = 0x80005678u;
+    bool took = take_program_exception(&c, pc, &pc);
+    bool ok = took && pc == PPC_PROGRAM_VECTOR && c.pc == PPC_PROGRAM_VECTOR &&
+              c.srr0 == 0x80005678u && c.srr1 == (PPC_MSR_EE | PPC_MSR_PR | 0x00002000u) &&
+              !(c.msr & (PPC_MSR_EE | PPC_MSR_PR));
+    if (!ok)
+        WHBLogPrintf("cpu_xlate: program exception delivery failed took=%d pc=%08X srr0=%08X",
+                     took, pc, c.srr0);
+
+    const uint32_t program_fault = 0x80007900u;
+    const uint32_t program_stop = program_fault + 4u;
+    wii_write_u32(program_fault, 0);
+    wii_write_u32(PPC_PROGRAM_VECTOR, 0x7C9A03A6u);      // mtsrr0 r4
+    wii_write_u32(PPC_PROGRAM_VECTOR + 4u, 0x4C000064u); // rfi
+    memset(&c, 0, sizeof c);
+    c.pc = program_fault;
+    c.gpr[4] = program_stop;
+    c.msr = PPC_MSR_EE | PPC_MSR_PR | 0x00002000u;
+    PpcXlateSession program_session;
+    PpcXlateResult program_result = ppc_xlate_run(&c, program_fault, program_stop, 16,
+                                                   &program_session);
+    ok &= program_result == PPC_XLATE_OK && program_session.stop == PPC_XSTOP_STOP_PC &&
+          c.pc == program_stop && c.srr0 == program_stop;
+    if (!(program_result == PPC_XLATE_OK && program_session.stop == PPC_XSTOP_STOP_PC &&
+          c.pc == program_stop && c.srr0 == program_stop))
+        WHBLogPrintf("cpu_xlate: program exception run failed r=%d stop=%d pc=%08X srr0=%08X",
+                     program_result, (int)program_session.stop, c.pc, c.srr0);
+
     wii_write_u32(PPC_EXTERNAL_VECTOR, 0x4E800020u);
     uint32_t di0 = (1u << 28) | (240u << 16) | 430u;
     wii_mmio_write(WII_VI_BASE + WII_VI_DISPLAY_INT_0, di0, 4);
     wii_mmio_write(WII_MMIO_PI_INTMR, WII_MMIO_PI_VI, 4);
     wii_vi_tick_vblank();
 
-    PpcContext c;
     memset(&c, 0, sizeof c);
     c.msr = PPC_MSR_EE | 0x00002000u;
-    uint32_t pc = 0x80001234u;
-    bool took = take_external_interrupt(&c, &pc);
-    bool ok = took && pc == PPC_EXTERNAL_VECTOR && c.pc == PPC_EXTERNAL_VECTOR &&
+    pc = 0x80001234u;
+    took = take_external_interrupt(&c, &pc);
+    ok &= took && pc == PPC_EXTERNAL_VECTOR && c.pc == PPC_EXTERNAL_VECTOR &&
               c.srr0 == 0x80001234u && c.srr1 == (PPC_MSR_EE | 0x00002000u) &&
               !(c.msr & PPC_MSR_EE);
     if (!ok)
@@ -1004,6 +1213,7 @@ bool ppc_xlate_interrupt_selftest(void) {
         WHBLogPrintf("cpu_xlate: decrementer interrupt delivery failed took=%d pc=%08X srr0=%08X",
                      took, pc, c.srr0);
 
+    wii_write_u32(PPC_PROGRAM_VECTOR, 0);
     wii_write_u32(PPC_EXTERNAL_VECTOR, 0);
     wii_mmio_reset();
     return ok;
@@ -1057,6 +1267,46 @@ bool ppc_xlate_mmio_selftest(void) {
     }
     WHBLogPrint("cpu_xlate: mmio scheme=wgp+ipc ok");
 
+    wii_mmio_reset();
+    static const uint32_t psq_wgp[] = {
+        0x3C60CC00, 0x60638000, 0xF0430000, 0x4E800020,
+    };
+    const uint32_t psq_base = 0x80007040u;
+    const uint32_t psq_stop = psq_base + (uint32_t)sizeof psq_wgp;
+    for (size_t i = 0; i < sizeof psq_wgp / sizeof psq_wgp[0]; ++i)
+        wii_write_u32(psq_base + (uint32_t)i * 4, psq_wgp[i]);
+    PpcContext psc; memset(&psc, 0, sizeof psc);
+    psc.pc = psq_base;
+    psc.lr = psq_stop;
+    psc.fpr[2].d = 1.0;
+    psc.ps1[2] = 2.0;
+    r = ppc_xlate_run(&psc, psq_base, psq_stop, 64, &s);
+    wdata = wii_mmio_wgp_data(&wlen);
+    if (r != PPC_XLATE_OK || wlen != 8 ||
+        memcmp(wdata, "\x3F\x80\x00\x00\x40\x00\x00\x00", 8) != 0) {
+        WHBLogPrintf("cpu_xlate: interpreted psq WGP failed r=%d len=%u", r, wlen);
+        return false;
+    }
+
+    wii_mmio_reset();
+    wii_write_u32(0x90002000u, WII_MMIO_WGP_EA);
+    static const uint32_t indirect_wgp[] = {
+        0x3C609000, 0x80832000, 0x38A000A5, 0x98A40000, 0x4E800020,
+    };
+    const uint32_t indirect_base = 0x80007060u;
+    const uint32_t indirect_stop = indirect_base + (uint32_t)sizeof indirect_wgp;
+    for (size_t i = 0; i < sizeof indirect_wgp / sizeof indirect_wgp[0]; ++i)
+        wii_write_u32(indirect_base + (uint32_t)i * 4, indirect_wgp[i]);
+    PpcContext iwc; memset(&iwc, 0, sizeof iwc);
+    iwc.pc = indirect_base;
+    iwc.lr = indirect_stop;
+    r = ppc_xlate_run(&iwc, indirect_base, indirect_stop, 64, &s);
+    wdata = wii_mmio_wgp_data(&wlen);
+    if (r != PPC_XLATE_OK || wlen != 1 || wdata[0] != 0xA5u) {
+        WHBLogPrintf("cpu_xlate: indirect WGP failed r=%d len=%u", r, wlen);
+        return false;
+    }
+
     ios_ipc_init();
     const uint32_t blk  = 0x90003000u;   // command block in MEM2
     const uint32_t path = 0x90003100u;
@@ -1108,9 +1358,9 @@ bool ppc_xlate_mmio_selftest(void) {
     }
 
     wii_mmio_reset();
-    wii_mmio_write(WII_DSP_ARAM_DMA_CNT_LO, 0x20, 2);
+    wii_mmio_write(WII_DSP_MAIL_TO_DSP_HI, 0x8000u, 2);
     static const uint32_t signed_mmio[] = {
-        0x3C60CC00, 0x60635004, 0xA9230000, 0x4E800020,
+        0x3C60CC00, 0x60635000, 0xA9230000, 0x4E800020,
     };
     const uint32_t sbase = 0x80007300u;
     const uint32_t sstop = sbase + (uint32_t)sizeof signed_mmio;
@@ -1163,5 +1413,41 @@ bool ppc_xlate_entry_selftest(void) {
                      c.gpr[3], wii_read_u32(0x90005000u));
         return false;
     }
+
+    const uint32_t cache_pc = 0x80007400u;
+    const uint32_t cache_stop = cache_pc + 8u;
+    wii_write_u32(cache_pc, 0x38630001u);      // addi r3,r3,1
+    wii_write_u32(cache_pc + 4u, 0x48000004u); // b cache_stop
+    ppc_xlate_invalidate_cache();
+    memset(&c, 0, sizeof c);
+    c.pc = cache_pc;
+    r = ppc_xlate_run(&c, cache_pc, cache_stop, 16, &s);
+    wii_write_u32(cache_pc, 0);
+    wii_write_u32(cache_pc + 4u, 0);
+    s_code_mutation_logs = 2u;
+    c.pc = cache_pc;
+    r = r == PPC_XLATE_OK ? ppc_xlate_run(&c, cache_pc, cache_stop, 16, &s) : r;
+    if (r != PPC_XLATE_OK || s.stop != PPC_XSTOP_STOP_PC || c.gpr[3] != 2 ||
+        s.cache_hits == 0) {
+        WHBLogPrintf("cpu_xlate: instruction cache retention failed r=%d stop=%d r3=%u hits=%u",
+                     r, (int)s.stop, c.gpr[3], s.cache_hits);
+        return false;
+    }
+
+    const uint32_t icbi_pc = cache_pc + 0x20u;
+    const uint32_t icbi_stop = icbi_pc + 8u;
+    wii_write_u32(icbi_pc, 0x7C001FACu);       // icbi 0,r3
+    wii_write_u32(icbi_pc + 4u, 0x48000004u);  // b icbi_stop
+    c.gpr[3] = cache_pc;
+    c.pc = icbi_pc;
+    r = ppc_xlate_run(&c, icbi_pc, icbi_stop, 16, &s);
+    c.pc = cache_pc;
+    r = r == PPC_XLATE_OK ? ppc_xlate_run(&c, cache_pc, cache_stop, 16, &s) : r;
+    if (r != PPC_XLATE_OK || s.stop != PPC_XSTOP_FAULT || s.last_pc != cache_pc) {
+        WHBLogPrintf("cpu_xlate: icbi invalidation failed r=%d stop=%d pc=%08X",
+                     r, (int)s.stop, s.last_pc);
+        return false;
+    }
+    ppc_xlate_invalidate_cache();
     return true;
 }

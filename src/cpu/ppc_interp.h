@@ -44,6 +44,9 @@ typedef enum {
     PPC_INTERP_ILLEGAL,  // an unimplemented / illegal instruction
 } PpcInterpResult;
 
+// Execute one pre-fetched instruction at ctx->pc.
+PpcInterpResult ppc_interp_step(PpcContext *ctx, uint32_t word);
+
 // Execute from ctx->pc until pc == stop_pc, an illegal instruction is hit, or
 // max_insts instructions have run.
 PpcInterpResult ppc_interp_run(PpcContext *ctx, uint32_t stop_pc,

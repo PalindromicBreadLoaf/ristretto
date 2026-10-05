@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Model of the Wii's address space inside a Cafe OS app.
+// Model of the Wii's address space.
 
 // MEM1: 24 MiB, physical 0x00000000. MEM2: 64 MiB, physical 0x10000000.
 #define WII_MEM1_EA_CACHED    0x80000000u
@@ -25,6 +25,7 @@
 // leaves the bank's physical offset (MEM1 at 0 MEM2 at 0x10000000).
 #define WII_FASTMEM_MASK      0x1FFFFFFFu
 #define WII_FASTMEM_WINDOW_SIZE (WII_MEM2_PHYS + WII_MEM2_SIZE)
+#define WII_DCBZ_LOW_CACHE_SIZE 0x00008000u
 
 bool wii_mem_init(void);
 void wii_mem_shutdown(void);

@@ -54,6 +54,20 @@ static bool direct_mem(uint8_t op, PpcInst *o) {
 
 // Memory shape for the indexed (rA + rB) load/store forms under opcode 31.
 static bool indexed_mem(uint16_t xo, PpcInst *o) {
+    static const struct { uint16_t xo; uint8_t size; bool store; } brev[] = {
+        {534, 4, false}, {790, 2, false},   // lwbrx  lhbrx
+        {662, 4, true},  {918, 2, true},    // stwbrx sthbrx
+    };
+    for (size_t i = 0; i < sizeof brev / sizeof brev[0]; ++i) {
+        if (brev[i].xo != xo)
+            continue;
+        o->class       = brev[i].store ? PPC_CLASS_STORE : PPC_CLASS_LOAD;
+        o->is_mem      = true;
+        o->mem_indexed = true;
+        o->mem_byterev = true;
+        o->mem_size    = brev[i].size;
+        return true;
+    }
     struct { uint16_t xo, size; bool store, update, fp; } t[] = {
         { 23, 4, false, false, false}, { 55, 4, false, true,  false},  // lwzx  lwzux
         { 87, 1, false, false, false}, {119, 1, false, true,  false},  // lbzx  lbzux
@@ -127,9 +141,13 @@ bool ppc_decode(uint32_t word, PpcInst *out) {
     uint8_t op = out->primary;
 
     switch (op) {
-    case 4: { // Paired-single family
-        out->class = PPC_CLASS_PS;
+    case 4: { // Paired-single family and dcbz_l
         out->xo    = (word >> 1) & 0x3FF;
+        if (out->xo == 1014) {
+            out->class = PPC_CLASS_SYSTEM;
+            return true;
+        }
+        out->class = PPC_CLASS_PS;
         uint8_t ps_op = (word >> 1) & 0x3Fu;
         if (ps_op == 6 || ps_op == 7 || ps_op == 38 || ps_op == 39) {
             out->is_mem      = true;
@@ -271,6 +289,8 @@ bool ppc_decode_selftest(void) {
         {"stfd",  0xD8240000, PPC_CLASS_STORE,  PPC_BR_NONE,     false, true,  false},
         {"lwzx",  0x7C64282E, PPC_CLASS_LOAD,   PPC_BR_NONE,     false, true,  false},
         {"stwx",  0x7C64292E, PPC_CLASS_STORE,  PPC_BR_NONE,     false, true,  false},
+        {"lwbrx", 0x7C642C2C, PPC_CLASS_LOAD,   PPC_BR_NONE,     false, true,  false},
+        {"sthbrx",0x7C642F2C, PPC_CLASS_STORE,  PPC_BR_NONE,     false, true,  false},
         {"b",     0x48000088, PPC_CLASS_BRANCH, PPC_BR_RELATIVE, true,  false, true},
         {"bl",    0x48000085, PPC_CLASS_BRANCH, PPC_BR_RELATIVE, true,  false, true},
         {"beq",   0x41820080, PPC_CLASS_BRANCH, PPC_BR_RELATIVE, true,  false, true},
@@ -333,6 +353,17 @@ bool ppc_decode_selftest(void) {
     if (in.class != PPC_CLASS_PS || in.imm != 4 || !in.ps_w || in.ps_i != 2 ||
         in.mem_update || !in.is_mem) {
         WHBLogPrint("ppc_decode: psq_l operand decode MISMATCH");
+        return false;
+    }
+    ppc_decode(0x10061FEC, &in);  // dcbz_l r6,r3
+    if (in.class != PPC_CLASS_SYSTEM || in.xo != 1014 || in.ra != 6 || in.rb != 3) {
+        WHBLogPrint("ppc_decode: dcbz_l decode MISMATCH");
+        return false;
+    }
+    ppc_decode(0x7C642F2C, &in);  // sthbrx r3,r4,r5
+    if (!in.mem_byterev || in.class != PPC_CLASS_STORE || in.mem_size != 2 ||
+        !in.mem_indexed || in.mem_update) {
+        WHBLogPrint("ppc_decode: sthbrx operand decode MISMATCH");
         return false;
     }
     ppc_decode(0x104327CE, &in);  // psq_stux f2,r3,r4,1,7

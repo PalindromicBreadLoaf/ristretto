@@ -56,6 +56,7 @@ typedef struct {
     bool     is_fp_mem;     // memory op targets an FPR
     bool     mem_update;    // update form
     bool     mem_indexed;   // indexed form
+    bool     mem_byterev;   // byte-reversed access
     uint8_t  mem_size;      // 1/2/4/8 bytes, or 0 for lmw/stmw
 
     // Paired-single quantized load/store controls.
