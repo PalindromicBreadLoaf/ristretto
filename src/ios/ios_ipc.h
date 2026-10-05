@@ -31,6 +31,9 @@ enum {
     IOS_GUEST_OPEN_RW    = 3,
 };
 
+// Sentinel dispatch result
+#define IOS_IPC_ASYNC ((int32_t)0x7FFFFFFE)
+
 // IOS return codes
 enum {
     IOS_IPC_SUCCESS = 0,
@@ -79,6 +82,12 @@ bool ios_ipc_vwii_nand_selftest(void);
 
 // Service one guest-resident IPC command block at effective address `cmd_block_ea`.
 int32_t ios_ipc_dispatch(uint32_t cmd_block_ea);
+
+// The command block currently being serviced by ios_ipc_dispatch.
+uint32_t ios_ipc_current_block(void);
+
+// Drive time-based IOS work.
+void ios_ipc_update(void);
 
 typedef enum {
     IOS_IPC_SELFTEST_PASS,

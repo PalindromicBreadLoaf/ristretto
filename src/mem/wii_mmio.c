@@ -5,10 +5,17 @@
 
 #include "audio/wii_audio.h"
 #include "ios/ios_ipc.h"
+#include "mem/wii_pe.h"
 #include "mem/wii_si.h"
 #include "mem/wii_vi.h"
 
 #include <string.h>
+
+// Completed IOS command blocks waiting to be presented.
+#define IPC_REPLY_QUEUE_CAP 32u
+static uint32_t s_reply_queue[IPC_REPLY_QUEUE_CAP];
+static uint32_t s_reply_head;
+static uint32_t s_reply_count;
 
 // Captured write-gather stream.
 #define WGP_CAP 0x10000u
@@ -30,11 +37,43 @@ static uint32_t s_pi_int_mask;
 static uint32_t pi_int_cause(void) {
     uint32_t cause = 0;
     if (wii_si_irq_pending()) cause |= WII_MMIO_PI_SI;
+    if (wii_audio_ai_irq_pending()) cause |= WII_MMIO_PI_AI;
+    if (wii_audio_dsp_irq_pending()) cause |= WII_MMIO_PI_DSP;
     if (wii_vi_irq_pending()) cause |= WII_MMIO_PI_VI;
-    if ((s_ipc_status & WII_MMIO_IPC_CTRL_Y2) &&
-        (s_ipc_interrupt_enable & WII_MMIO_IPC_CTRL_IY2))
+    cause |= wii_pe_irq_cause();
+    if (((s_ipc_status & WII_MMIO_IPC_CTRL_Y1) &&
+         (s_ipc_interrupt_enable & WII_MMIO_IPC_CTRL_IY1)) ||
+        ((s_ipc_status & WII_MMIO_IPC_CTRL_Y2) &&
+         (s_ipc_interrupt_enable & WII_MMIO_IPC_CTRL_IY2)))
         cause |= WII_MMIO_PI_IPC;
     return cause;
+}
+
+static void ipc_reply_drain(void) {
+    if (s_reply_count == 0 || (s_ipc_status & WII_MMIO_IPC_CTRL_Y1))
+        return;
+    s_ipc_arm_msg = s_reply_queue[s_reply_head];
+    s_reply_head = (s_reply_head + 1u) % IPC_REPLY_QUEUE_CAP;
+    --s_reply_count;
+    s_ipc_status |= WII_MMIO_IPC_CTRL_Y1;
+    s_ipc_stats.replies++;
+}
+
+static void ipc_reply_enqueue(uint32_t block) {
+    if (s_reply_count >= IPC_REPLY_QUEUE_CAP)
+        return;  // guest is not draining; drop rather than corrupt the ring
+    uint32_t tail = (s_reply_head + s_reply_count) % IPC_REPLY_QUEUE_CAP;
+    s_reply_queue[tail] = block;
+    ++s_reply_count;
+}
+
+void wii_mmio_ipc_post_reply(uint32_t cmd_block_ea) {
+    ipc_reply_enqueue(cmd_block_ea);
+    ipc_reply_drain();
+}
+
+bool wii_mmio_ipc_reply_free(void) {
+    return !(s_ipc_status & WII_MMIO_IPC_CTRL_Y1);
 }
 
 void wii_mmio_reset(void) {
@@ -46,8 +85,11 @@ void wii_mmio_reset(void) {
     s_ipc_status = 0;
     s_ipc_interrupt_enable = 0;
     memset(&s_ipc_stats, 0, sizeof s_ipc_stats);
+    s_reply_head = 0;
+    s_reply_count = 0;
     s_pi_int_mask = 0;
     wii_audio_reset();
+    wii_pe_reset();
     wii_si_reset();
     wii_vi_reset();
 }
@@ -82,6 +124,10 @@ void wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size) {
         wii_vi_write(ea - WII_VI_BASE, (uint32_t)value, size);
         return;
     }
+    if (wii_ea_is_pe(ea)) {
+        wii_pe_write(ea - WII_PE_BASE, (uint32_t)value, size);
+        return;
+    }
     if (wii_audio_is_mmio(ea)) {
         wii_audio_write(ea, (uint32_t)value, size);
         return;
@@ -100,19 +146,22 @@ void wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size) {
     case WII_MMIO_IPC_PPCCTRL:
         s_ipc_interrupt_enable = (uint32_t)value &
                                  (WII_MMIO_IPC_CTRL_IY1 | WII_MMIO_IPC_CTRL_IY2);
-        if ((value & WII_MMIO_IPC_CTRL_Y2) && s_ipc_arm_msg != 0) {
+        if ((value & WII_MMIO_IPC_CTRL_Y1) && s_ipc_arm_msg != 0) {
             s_ipc_arm_msg = 0;
-            s_ipc_status &= ~WII_MMIO_IPC_CTRL_Y2;
-            s_ipc_stats.acknowledgements++;
-        }
-        if (value & WII_MMIO_IPC_CTRL_Y1)
             s_ipc_status &= ~WII_MMIO_IPC_CTRL_Y1;
+            s_ipc_stats.acknowledgements++;
+            ipc_reply_drain();
+        }
+        if (value & WII_MMIO_IPC_CTRL_Y2)
+            s_ipc_status &= ~WII_MMIO_IPC_CTRL_Y2;
         if (value & WII_MMIO_IPC_CTRL_X1) {
-            ios_ipc_dispatch(s_ipc_msg);
-            s_ipc_arm_msg = s_ipc_msg;
-            s_ipc_status |= WII_MMIO_IPC_CTRL_Y1 | WII_MMIO_IPC_CTRL_Y2;
+            int32_t rc = ios_ipc_dispatch(s_ipc_msg);
             s_ipc_stats.requests++;
-            s_ipc_stats.replies++;
+            s_ipc_status |= WII_MMIO_IPC_CTRL_Y2;
+            if (rc != IOS_IPC_ASYNC) {
+                ipc_reply_enqueue(s_ipc_msg);
+                ipc_reply_drain();
+            }
         }
         return;
     default:
@@ -123,6 +172,8 @@ void wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size) {
 uint32_t wii_mmio_read(uint32_t ea, uint32_t size) {
     if (wii_ea_is_vi(ea))
         return wii_vi_read(ea - WII_VI_BASE, size);
+    if (wii_ea_is_pe(ea))
+        return wii_pe_read(ea - WII_PE_BASE, size);
     if (wii_audio_is_mmio(ea))
         return wii_audio_read(ea, size);
     if (wii_si_is_mmio(ea))
@@ -140,8 +191,12 @@ uint32_t wii_mmio_read(uint32_t ea, uint32_t size) {
     return 0;
 }
 
+uint32_t wii_mmio_irq_cause(void) {
+    return pi_int_cause();
+}
+
 bool wii_mmio_irq_pending(void) {
-    return (pi_int_cause() & s_pi_int_mask) != 0;
+    return (wii_mmio_irq_cause() & s_pi_int_mask) != 0;
 }
 
 void wii_mmio_set_wgp_sink(WiiWgpSink sink, void *user) {
@@ -198,6 +253,17 @@ bool wii_mmio_selftest(void) {
     wii_mmio_set_wgp_sink(NULL, NULL);
     wii_mmio_reset();
 
+    if (!wii_pe_selftest())
+        return false;
+    wii_pe_reset();
+
+    wii_mmio_write(WII_AI_WII_BASE + 8u, 0x12345678u, 4);
+    if (wii_mmio_read(WII_AI_SAMPLE_COUNTER, 4) != 0x12345678u) {
+        wii_mmio_reset();
+        return false;
+    }
+    wii_mmio_reset();
+
     uint32_t di0 = (1u << 28) | (240u << 16);
     wii_mmio_write(WII_VI_BASE + WII_VI_DISPLAY_INT_0, di0, 4);
     wii_mmio_write(WII_MMIO_PI_INTMR, WII_MMIO_PI_VI, 4);
@@ -209,36 +275,52 @@ bool wii_mmio_selftest(void) {
     }
     wii_mmio_reset();
 
-    wii_mmio_write(WII_MMIO_IPC_PPCCTRL,
-                   WII_MMIO_IPC_CTRL_IY1 | WII_MMIO_IPC_CTRL_IY2, 4);
+    const uint32_t ipc_int_en = WII_MMIO_IPC_CTRL_IY1 | WII_MMIO_IPC_CTRL_IY2;
+    wii_mmio_write(WII_MMIO_IPC_PPCCTRL, ipc_int_en, 4);
     wii_mmio_write(WII_MMIO_PI_INTMR, WII_MMIO_PI_IPC, 4);
     wii_mmio_write(WII_MMIO_IPC_PPCMSG, 0x90000000u, 4);
-    wii_mmio_write(WII_MMIO_IPC_PPCCTRL,
-                   WII_MMIO_IPC_CTRL_IY1 | WII_MMIO_IPC_CTRL_IY2 |
-                   WII_MMIO_IPC_CTRL_X1, 4);
+    wii_mmio_write(WII_MMIO_IPC_PPCCTRL, ipc_int_en | WII_MMIO_IPC_CTRL_X1, 4);
+
     WiiIpcStats ipc = wii_mmio_ipc_stats();
     if (wii_mmio_read(WII_MMIO_IPC_ARMMSG, 4) != 0x90000000u ||
+        !(wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y1) ||
+        !(wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y2) ||
         !(wii_mmio_read(WII_MMIO_PI_INTSR, 4) & WII_MMIO_PI_IPC) ||
         !wii_mmio_irq_pending() || ipc.requests != 1 || ipc.replies != 1) {
         wii_mmio_reset();
         return false;
     }
-    wii_mmio_write(WII_MMIO_IPC_PPCCTRL,
-                   WII_MMIO_IPC_CTRL_IY1 | WII_MMIO_IPC_CTRL_IY2 |
-                   WII_MMIO_IPC_CTRL_Y2, 4);
+
+    wii_mmio_write(WII_MMIO_IPC_PPCCTRL, ipc_int_en | WII_MMIO_IPC_CTRL_Y2, 4);
+    if ((wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y2) ||
+        !(wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y1) ||
+        !wii_mmio_irq_pending()) {
+        wii_mmio_reset();
+        return false;
+    }
+
+    wii_mmio_write(WII_MMIO_IPC_PPCCTRL, ipc_int_en | WII_MMIO_IPC_CTRL_Y1, 4);
     ipc = wii_mmio_ipc_stats();
     if (wii_mmio_irq_pending() || ipc.acknowledgements != 1 ||
-        !(wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y1)) {
+        (wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y1)) {
         wii_mmio_reset();
         return false;
     }
-    wii_mmio_write(WII_MMIO_IPC_PPCCTRL,
-                   WII_MMIO_IPC_CTRL_IY1 | WII_MMIO_IPC_CTRL_IY2 |
-                   WII_MMIO_IPC_CTRL_Y1, 4);
-    if (wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y1) {
+
+    wii_mmio_ipc_post_reply(0x90000100u);
+    wii_mmio_ipc_post_reply(0x90000200u);
+
+    if (wii_mmio_read(WII_MMIO_IPC_ARMMSG, 4) != 0x90000100u ||
+        wii_mmio_ipc_reply_free()) {
         wii_mmio_reset();
         return false;
     }
+    wii_mmio_write(WII_MMIO_IPC_PPCCTRL, ipc_int_en | WII_MMIO_IPC_CTRL_Y1, 4);
+    if (wii_mmio_read(WII_MMIO_IPC_ARMMSG, 4) != 0x90000200u) {
+        wii_mmio_reset();
+        return false;
+    }
+
     wii_mmio_reset();
     return ok;
 }
