@@ -17,6 +17,7 @@
 
 #include "host_log.h"
 #include "selftest.h"
+#include "version.h"
 #include "boot/boot.h"
 #include "audio/audio_out.h"
 #include "audio/wii_audio.h"
@@ -63,9 +64,19 @@ static bool startLog(void) {
     char path[256];
     snprintf(path, sizeof(path), "%s/wiiu/apps/ristretto/ristretto-debug.log",
              WHBGetSdCardMountPath());
-    const bool ok = host_log_start(path);
-    if (ok) WHBLogPrintf("log: writing %s", path);
-    return ok;
+    return host_log_start(path);
+}
+
+static void logVersion(void) {
+    OSCalendarTime now;
+    OSTicksToCalendarTime(OSGetTime(), &now);
+#ifdef RISTRETTO_DEBUG
+    const char *kind = "debug";
+#else
+    const char *kind = "release";
+#endif
+    WHBLogPrintf("Ristretto %s (%s, %s) started %04d-%02d-%02d %02d:%02d:%02d", RISTRETTO_VERSION, RISTRETTO_COMMIT,
+                 kind, now.tm_year, now.tm_mon + 1, now.tm_mday, now.tm_hour, now.tm_min, now.tm_sec);
 }
 
 static void stopLog(void) {
@@ -479,7 +490,9 @@ static void startGuest(void) {
 
 int main(int argc, char **argv) {
     WHBProcInit();
-    if (!startLog()) WHBLogPrint("log: SD capture unavailable");
+    const bool logging = startLog();
+    logVersion();
+    if (!logging) WHBLogPrint("log: SD capture unavailable");
     if (!gx_thread_start()) {
         WHBLogPrint("Failed to start the graphics thread");
         stopLog();

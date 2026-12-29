@@ -3,7 +3,7 @@
 
 cmake_minimum_required(VERSION 3.13)
 
-project(ristretto C CXX)
+project(ristretto VERSION 0.1.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "CafeOS")
     message(FATAL_ERROR
@@ -99,7 +99,15 @@ if(RISTRETTO_DEBUG)
     target_compile_definitions(ristretto PRIVATE RISTRETTO_DEBUG)
 endif()
 
-target_include_directories(ristretto PRIVATE src)
+set(GENERATED_DIR ${CMAKE_BINARY_DIR}/generated)
+add_custom_target(version
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DVERSION=${PROJECT_VERSION}
+            -DOUTPUT=${GENERATED_DIR}/version.h -P ${CMAKE_SOURCE_DIR}/cmake/version.cmake
+    BYPRODUCTS ${GENERATED_DIR}/version.h
+    VERBATIM)
+add_dependencies(ristretto version)
+
+target_include_directories(ristretto PRIVATE src ${GENERATED_DIR})
 
 set(RISTRETTO_EFB_SCALE 1 CACHE STRING "Internal render resolution (must be a multiple of 640x528)")
 target_compile_definitions(ristretto PRIVATE GX_EFB_SCALE=${RISTRETTO_EFB_SCALE})

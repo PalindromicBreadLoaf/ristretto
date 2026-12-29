@@ -11,6 +11,7 @@
 #include "mem/wii_memory.h"
 #include "ui/menu_draw.h"
 #include "ui/picture.h"
+#include "version.h"
 
 #define ARENA_EA     0x92E00000u
 #define ARENA_SIZE   0x00100000u
@@ -25,6 +26,7 @@
 #define ROW_STEP    72.0f
 #define TEXT_SIZE   25.0f
 #define TEXT_DOWN   8.5f
+#define VERSION_SIZE 18.0f
 #define EMPTY_ALPHA 0.3f
 
 #define INK    0x333333FFu
@@ -162,6 +164,8 @@ void settings_draw(GxWriter *w, float alpha, int32_t focus) {
 
     draw_button(w, back, PIC_BACK, focus == SETTINGS_BACK, alpha);
     draw_text(w, back, fade(INK, alpha), "Back");
+    menu_text(w, MENU_WIDTH - title.x, back.y + back.h / 2.0f + TEXT_DOWN, VERSION_SIZE, screen.w / 2.0f, TEXT_RIGHT,
+              fade(WHITE, alpha), "Version " RISTRETTO_VERSION " (" RISTRETTO_COMMIT ")");
 }
 
 static bool inside(MenuRect r, float x, float y) {
