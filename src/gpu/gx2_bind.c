@@ -56,6 +56,35 @@ static void setup_samplers(Gx2BoundShader *out, const uint8_t *locs,
     }
 }
 
+bool gx2_bind_build_vertex(Gx2VertexProgram *out, const uint8_t *prog, size_t size,
+                           const Gx2VsRegs *regs, const GX2AttribStream *attribs,
+                           uint32_t attrib_count) {
+    memset(out, 0, sizeof *out);
+    const uint32_t fs_size = GX2CalcFetchShaderSizeEx(attrib_count,
+                                                      GX2_FETCH_SHADER_TESSELLATION_NONE,
+                                                      GX2_TESSELLATION_MODE_DISCRETE);
+    out->vs_program = alloc_program(prog, size);
+    out->fs_program = memalign(GX2_SHADER_PROGRAM_ALIGNMENT, fs_size);
+    if (!out->vs_program || !out->fs_program) {
+        gx2_bind_free_vertex(out);
+        return false;
+    }
+    memcpy(&out->vs.regs, regs, sizeof out->vs.regs);
+    out->vs.size = (uint32_t)size;
+    out->vs.program = out->vs_program;
+    out->vs.mode = GX2_SHADER_MODE_UNIFORM_REGISTER;
+    GX2InitFetchShaderEx(&out->fs, out->fs_program, attrib_count, attribs,
+                         GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, out->fs_program, fs_size);
+    return true;
+}
+
+void gx2_bind_free_vertex(Gx2VertexProgram *out) {
+    free(out->vs_program);
+    free(out->fs_program);
+    memset(out, 0, sizeof *out);
+}
+
 bool gx2_bind_build(Gx2BoundShader *out,
                     const uint8_t *vs_prog, size_t vs_size, const Gx2VsRegs *vs_regs,
                     const uint8_t *ps_prog, size_t ps_size, const Gx2PsRegs *ps_regs,
@@ -107,7 +136,7 @@ bool gx2_bind_build(Gx2BoundShader *out,
     return true;
 }
 
-bool gx2_bind_build_modulate(Gx2BoundShader *out,
+bool gx2_bind_build_direct(Gx2BoundShader *out, bool modulate, bool split_depth,
                              const GX2AttribStream *attribs, uint32_t attrib_count) {
     if (!out) return false;
 
@@ -115,7 +144,8 @@ bool gx2_bind_build_modulate(Gx2BoundShader *out,
     static uint8_t ps_buf[512];
 
     ShaderGenVs vs_cfg = {.has_color = true, .num_texcoords = 1};
-    ShaderGenPs ps_cfg = {.sample_texture = true, .modulate_color = true};
+    ShaderGenPs ps_cfg = {.sample_texture = true, .modulate_color = modulate,
+                          .split_depth = split_depth};
 
     size_t vs_size = shader_gen_vs(vs_buf, sizeof(vs_buf), &vs_cfg);
     size_t ps_size = shader_gen_ps(ps_buf, sizeof(ps_buf), &ps_cfg);
@@ -130,9 +160,9 @@ bool gx2_bind_build_modulate(Gx2BoundShader *out,
     Gx2PsRegs pregs;
     if (!gx2_vs_regs(&vregs, &vshape) || !gx2_ps_regs(&pregs, &pshape)) return false;
 
-    static const uint8_t modulate_loc[1] = {0};
+    static const uint8_t sampler_loc[1] = {0};
     return gx2_bind_build(out, vs_buf, vs_size, &vregs, ps_buf, ps_size, &pregs,
-                          attribs, attrib_count, modulate_loc, 1);
+                          attribs, attrib_count, sampler_loc, 1);
 }
 
 bool gx2_bind_build_tev(Gx2BoundShader *out, const TevConfig *cfg,
@@ -145,7 +175,7 @@ bool gx2_bind_build_tev_ex(Gx2BoundShader *out, const TevConfig *cfg,
                            const GX2AttribStream *attribs, uint32_t attrib_count) {
     if (!out || !cfg) return false;
 
-    static uint8_t ps_buf[8192];
+    static uint8_t ps_buf[16384];
     size_t ps_size = tev_shader_gen_ps(ps_buf, sizeof(ps_buf), cfg);
     if (ps_size == 0) return false;
 
@@ -154,35 +184,17 @@ bool gx2_bind_build_tev_ex(Gx2BoundShader *out, const TevConfig *cfg,
     Gx2PsRegs pregs;
     if (!gx2_ps_regs(&pregs, &pshape)) return false;
 
-    // One sampler per distinct texmap the config samples.
-    uint8_t  locs[GX2_BIND_MAX_SAMPLERS];
-    uint32_t nloc = 0;
-    bool     seen_map[GX2_BIND_MAX_SAMPLERS] = {false};
-    uint32_t ntexcoord = 0;
-    bool     seen_coord[GX2_BIND_MAX_SAMPLERS] = {false};
-    for (uint32_t s = 0; s < cfg->num_stages; ++s) {
-        const TevStage *st = &cfg->stage[s];
-        if (!st->tex_enable) continue;
-        uint8_t m = st->texmap & (GX2_BIND_MAX_SAMPLERS - 1);
-        if (!seen_map[m]) { seen_map[m] = true; locs[nloc++] = m; }
-        uint8_t tc = st->texcoord & (GX2_BIND_MAX_SAMPLERS - 1);
-        if (!seen_coord[tc]) { seen_coord[tc] = true; ++ntexcoord; }
-    }
-    for (uint32_t s = 0; s < cfg->num_stages; ++s) {
-        const uint32_t ind = cfg->stage[s].indirect;
-        if (((ind >> 9) & 3u) == 0 && ((ind >> 7) & 3u) == 0) continue;
-        const TevIndirectStage *is = &cfg->indirect_stage[ind & 3u];
-        uint8_t m = is->texmap & (GX2_BIND_MAX_SAMPLERS - 1);
-        if (!seen_map[m]) { seen_map[m] = true; locs[nloc++] = m; }
-        uint8_t tc = is->texcoord & (GX2_BIND_MAX_SAMPLERS - 1);
-        if (!seen_coord[tc]) { seen_coord[tc] = true; ++ntexcoord; }
-    }
+    uint8_t locs[GX2_BIND_MAX_SAMPLERS], coords[8];
+    const uint32_t nloc = tev_shader_gen_texmaps(cfg, locs);
+    const uint32_t ntexcoord = tev_shader_gen_texcoords(cfg, coords);
 
     // Generate the matching vertex shader.
     static uint8_t vs_buf[512];
     ShaderGenVs vs_cfg = {.has_color = true, .has_color1 = tev_uses_raster_color1(cfg),
                           .num_texcoords = ntexcoord, .transform_position = transform_position,
-                          .has_fog = cfg->pixel.fog_type != 0};
+                          .has_fog = tev_shader_gen_reads_depth(cfg)};
+    for (uint32_t k = 0; k < ntexcoord; ++k)
+        vs_cfg.projected[k] = cfg->projected >> coords[k] & 1u;
     if (texgen)
         for (uint32_t k = 0; k < ntexcoord && k < 8; ++k) vs_cfg.texgen[k] = texgen[k];
     size_t vs_size = shader_gen_vs(vs_buf, sizeof(vs_buf), &vs_cfg);

@@ -47,7 +47,7 @@ bool gx2_bind_build(Gx2BoundShader *out,
                     const GX2AttribStream *attribs, uint32_t attrib_count,
                     const uint8_t *sampler_locs, uint32_t sampler_count);
 
-bool gx2_bind_build_modulate(Gx2BoundShader *out,
+bool gx2_bind_build_direct(Gx2BoundShader *out, bool modulate, bool split_depth,
                              const GX2AttribStream *attribs, uint32_t attrib_count);
 
 // Build a bindable trio from a decoded multi-stage TEV config.
@@ -60,6 +60,18 @@ bool gx2_bind_build_tev_ex(Gx2BoundShader *out, const TevConfig *cfg,
 
 // Upload the TEV colour/konst registers as the pixel-shader uniform cfile.
 void gx2_bind_set_tev_uniforms(const TevConfig *cfg);
+
+typedef struct {
+    GX2VertexShader vs;
+    GX2FetchShader  fs;
+    void *vs_program;
+    void *fs_program;
+} Gx2VertexProgram;
+
+bool gx2_bind_build_vertex(Gx2VertexProgram *out, const uint8_t *prog, size_t size,
+                           const Gx2VsRegs *regs, const GX2AttribStream *attribs,
+                           uint32_t attrib_count);
+void gx2_bind_free_vertex(Gx2VertexProgram *out);
 
 // Release the GPU-visible program buffers.
 void gx2_bind_free(Gx2BoundShader *out);
