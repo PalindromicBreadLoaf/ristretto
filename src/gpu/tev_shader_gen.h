@@ -25,6 +25,15 @@ extern "C" {
 // Emit the R700 pixel program for cfg into buf.
 size_t tev_shader_gen_ps(uint8_t *buf, size_t cap, const TevConfig *cfg);
 
+// Whether the program interpolates clip-space z and w after the texcoords.
+bool tev_shader_gen_reads_depth(const TevConfig *cfg);
+
+// The distinct texcoords and texture units the program reads.
+uint32_t tev_shader_gen_texcoords(const TevConfig *cfg, uint8_t slots[8]);
+uint32_t tev_shader_gen_texmaps(const TevConfig *cfg, uint8_t maps[8]);
+
+uint8_t tev_shader_gen_wide_inputs(const TevConfig *cfg);
+
 // Fill the shader shape that matches the program.
 void tev_shader_gen_ps_shape(const TevConfig *cfg, Gx2PsShape *out);
 

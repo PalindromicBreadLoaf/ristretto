@@ -14,7 +14,8 @@ extern "C" {
 #endif
 
 #define GX_TEV_MAX_STAGES 16
-#define GX_TEV_PS_CFILE_COUNT 20
+#define GX_TEV_PS_CFILE_COUNT 28
+#define GX_TEV_PS_SCALE_CFILE 20
 
 // Colour combiner input select
 enum {
@@ -85,6 +86,7 @@ typedef struct {
     uint8_t efb_format;
     uint8_t ztex_format;
     uint8_t ztex_op;
+    bool    ztex_export;
     uint32_t ztex_bias;
     uint8_t fog_type;
     bool    fog_ortho;
@@ -107,6 +109,13 @@ typedef struct {
     float    color[4][4];
     float    konst[4][4];
     TevIndirectStage indirect_stage[4];
+    uint8_t  ordered_texcoord[GX_TEV_MAX_STAGES + 4];
+    uint8_t  num_ind_stages;
+    uint8_t  projected;     // texcoords to divide by their third component
+    uint8_t  wide;          // registers holding values outside 0...255
+    uint16_t rescaled;
+    float    coord_size[8][2];
+    float    map_size[8][2];
     float    indirect_mtx[3][2][4];
     TevPixelState pixel;
 } TevConfig;
@@ -116,6 +125,8 @@ void gx_tev_reset(TevConfig *cfg);
 
 // Fold one BP register load into the config.
 void gx_tev_apply_bp(TevConfig *cfg, uint8_t reg, uint32_t value);
+
+void gx_tev_limit_texcoords(TevConfig *cfg, uint32_t num_texgens);
 
 // Lay the colour/konst registers into the pixel-shader uniform cfile the
 // generated multi-stage TEV program expects.

@@ -15,6 +15,7 @@ enum {
     BP_IND_SCALE0 = 0x25,
     BP_IND_SCALE1 = 0x26,
     BP_IND_REF = 0x27,
+    BP_COORD_SIZE_BASE = 0x30,
     BP_TREF_BASE  = 0x28,  // 0x28..0x2F: two stage orders per register
     BP_TREF_LAST  = 0x2F,
     BP_COMB_BASE  = 0xC0,  // 0xC0..0xDF: colour (even) + alpha (odd) per stage
@@ -126,6 +127,8 @@ static void decode_order(TevStage *even, TevStage *odd, uint32_t v) {
 void gx_tev_reset(TevConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->num_stages = 1;
+    for (int i = 0; i < 8; ++i)
+        cfg->coord_size[i][0] = cfg->coord_size[i][1] = cfg->map_size[i][0] = cfg->map_size[i][1] = 1.0f;
     // Identity swap tables
     for (int t = 0; t < 4; ++t)
         for (int ch = 0; ch < 4; ++ch)
@@ -137,6 +140,12 @@ void gx_tev_apply_bp(TevConfig *cfg, uint8_t reg, uint32_t value) {
 
     if (reg == BP_GENMODE) {
         cfg->num_stages = (uint8_t)(bits(value, 10, 4) + 1u);  // stored as count-1
+        cfg->num_ind_stages = (uint8_t)bits(value, 16, 3);
+        return;
+    }
+    if (reg >= BP_COORD_SIZE_BASE && reg < BP_COORD_SIZE_BASE + 16u) {
+        const uint32_t i = reg - BP_COORD_SIZE_BASE;
+        cfg->coord_size[i / 2u][i & 1u] = (float)(bits(value, 0, 16) + 1u);
         return;
     }
     if (reg >= BP_IND_MTX_BASE && reg <= BP_IND_MTX_LAST) {
@@ -151,6 +160,7 @@ void gx_tev_apply_bp(TevConfig *cfg, uint8_t reg, uint32_t value) {
         for (uint32_t i = 0; i < 4; ++i) {
             cfg->indirect_stage[i].texmap = (uint8_t)bits(value, i * 6, 3);
             cfg->indirect_stage[i].texcoord = (uint8_t)bits(value, i * 6 + 3, 3);
+            cfg->ordered_texcoord[GX_TEV_MAX_STAGES + i] = cfg->indirect_stage[i].texcoord;
         }
         return;
     }
@@ -165,6 +175,8 @@ void gx_tev_apply_bp(TevConfig *cfg, uint8_t reg, uint32_t value) {
     if (reg >= BP_TREF_BASE && reg <= BP_TREF_LAST) {
         uint32_t pair = reg - BP_TREF_BASE;
         decode_order(&cfg->stage[pair * 2], &cfg->stage[pair * 2 + 1], value);
+        for (uint32_t i = pair * 2; i < pair * 2 + 2; ++i)
+            cfg->ordered_texcoord[i] = cfg->stage[i].texcoord;
         return;
     }
     if (reg >= BP_COMB_BASE && reg <= BP_COMB_LAST) {
@@ -188,6 +200,13 @@ void gx_tev_apply_bp(TevConfig *cfg, uint8_t reg, uint32_t value) {
         } else {
             dst[0] = (float)sx11(bits(value, 0, 11)) / 255.0f;   // red
             dst[3] = (float)sx11(bits(value, 12, 11)) / 255.0f;  // alpha
+        }
+        if (!is_konst) {
+            const bool color = dst[0] < 0.0f || dst[0] > 1.0f || dst[1] < 0.0f || dst[1] > 1.0f ||
+                               dst[2] < 0.0f || dst[2] > 1.0f;
+            const bool alpha = dst[3] < 0.0f || dst[3] > 1.0f;
+            cfg->wide = (uint8_t)((cfg->wide & ~(3u << (2u * num))) |
+                                  ((color ? 1u : 0u) | (alpha ? 2u : 0u)) << (2u * num));
         }
         return;
     }
@@ -236,13 +255,21 @@ void gx_tev_apply_bp(TevConfig *cfg, uint8_t reg, uint32_t value) {
     }
 }
 
+void gx_tev_limit_texcoords(TevConfig *cfg, uint32_t num_texgens) {
+    for (uint32_t i = 0; i < GX_TEV_MAX_STAGES + 4u; ++i) {
+        const uint8_t coord = cfg->ordered_texcoord[i] < num_texgens ? cfg->ordered_texcoord[i] : 0;
+        if (i < GX_TEV_MAX_STAGES) cfg->stage[i].texcoord = coord;
+        else cfg->indirect_stage[i - GX_TEV_MAX_STAGES].texcoord = coord;
+    }
+}
+
 void gx_tev_build_ps_cfile(const TevConfig *cfg, float out[GX_TEV_PS_CFILE_COUNT][4]) {
     for (int i = 0; i < 4; ++i)
         for (int ch = 0; ch < 4; ++ch) out[i][ch] = cfg->color[i][ch];
     for (int i = 0; i < 4; ++i)
         for (int ch = 0; ch < 4; ++ch) out[4 + i][ch] = cfg->konst[i][ch];
-    out[8][0] = (float)cfg->pixel.alpha_ref0 / 255.0f;
-    out[8][1] = (float)cfg->pixel.alpha_ref1 / 255.0f;
+    out[8][0] = (float)cfg->pixel.alpha_ref0;
+    out[8][1] = (float)cfg->pixel.alpha_ref1;
     out[8][2] = cfg->pixel.rgba6 ? (float)(cfg->pixel.dst_alpha >> 2) / 63.0f
                                   : (float)cfg->pixel.dst_alpha / 255.0f;
     out[8][3] = 0.0f;
@@ -261,7 +288,13 @@ void gx_tev_build_ps_cfile(const TevConfig *cfg, float out[GX_TEV_PS_CFILE_COUNT
     out[17][0] = fog_float(cfg->pixel.fog_a);
     out[17][1] = fog_float(cfg->pixel.fog_c);
     out[17][2] = (float)(cfg->pixel.fog_b_magnitude & 0xFFFFFFu) / 16777216.0f;
-    out[17][3] = (float)(cfg->pixel.fog_b_shift & 0x1Fu);
+    out[17][3] = 1.0f / (float)(1u << (cfg->pixel.fog_b_shift & 0x1Fu));
+    for (uint32_t i = 0; i < 8; ++i) {
+        out[GX_TEV_PS_SCALE_CFILE + i][0] = cfg->coord_size[i][0];
+        out[GX_TEV_PS_SCALE_CFILE + i][1] = cfg->coord_size[i][1];
+        out[GX_TEV_PS_SCALE_CFILE + i][2] = 1.0f / cfg->map_size[i][0];
+        out[GX_TEV_PS_SCALE_CFILE + i][3] = 1.0f / cfg->map_size[i][1];
+    }
 }
 
 // Self test
@@ -385,7 +418,7 @@ int gx_tev_selftest(void) {
     cfg.pixel.rgba6 = true;
     cfg.pixel.dst_alpha = 0x80;
     gx_tev_build_ps_cfile(&cfg, cfile);
-    if (cfile[8][0] != 32.0f / 255.0f || cfile[8][1] != 224.0f / 255.0f ||
+    if (cfile[8][0] != 32.0f || cfile[8][1] != 224.0f ||
         cfile[8][2] != 32.0f / 63.0f || cfile[9][0] != 63.0f ||
         cfile[9][1] != 1.0f / 63.0f)
         return 0;
@@ -400,6 +433,9 @@ int gx_tev_selftest(void) {
     gx_tev_apply_bp(&cfg, BP_IND_MTX_BASE + 2, (uint32_t)128u | ((uint32_t)64u << 11) |
                                           (1u << 22));
     gx_tev_apply_bp(&cfg, BP_IND_STAGE_BASE, 1u | (3u << 7) | (1u << 9));
+    gx_tev_limit_texcoords(&cfg, 4);
+    if (cfg.indirect_stage[0].texcoord != 0) return 0;
+    gx_tev_limit_texcoords(&cfg, 5);
     if (cfg.indirect_stage[0].texmap != 3 || cfg.indirect_stage[0].texcoord != 4 ||
         cfg.indirect_stage[0].scale_s != 2 || cfg.indirect_stage[1].scale_t != 5 ||
         cfg.stage[0].indirect != (1u | (3u << 7) | (1u << 9)) ||
