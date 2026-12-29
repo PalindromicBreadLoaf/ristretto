@@ -13,7 +13,8 @@
 #define AES_KEY_SIZE   16
 
 typedef struct {
-    uint8_t round_keys[176];  // 11 keys of 16 bytes
+    uint8_t  round_keys[176];  // 11 keys of 16 bytes
+    uint32_t dec_keys[44];
 } AesKey;
 
 void aes128_set_key(AesKey *ctx, const uint8_t key[AES_KEY_SIZE]);

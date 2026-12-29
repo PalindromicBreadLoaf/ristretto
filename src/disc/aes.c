@@ -24,13 +24,36 @@ static const uint8_t kSbox[256] = {
     0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
 };
 
-static uint8_t s_inv_sbox[256];
-static bool    s_inv_ready = false;
+static uint8_t  s_inv_sbox[256];
+static uint32_t s_dec_table[256];  // InvMixColumns(InvSubBytes(x)) for the top byte of a column
+static bool     s_tables_ready = false;
 
-static void build_inv_sbox(void) {
-    if (s_inv_ready) return;
+static uint8_t gf_mul(uint8_t a, uint8_t b);
+
+static uint32_t ror32(uint32_t v, uint32_t n) {
+    return (v >> n) | (v << (32u - n));
+}
+
+static uint32_t load_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void store_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static void build_tables(void) {
+    if (s_tables_ready) return;
     for (int i = 0; i < 256; ++i) s_inv_sbox[kSbox[i]] = (uint8_t)i;
-    s_inv_ready = true;
+    for (int i = 0; i < 256; ++i) {
+        const uint8_t v = s_inv_sbox[i];
+        s_dec_table[i] = (uint32_t)gf_mul(v, 14) << 24 | (uint32_t)gf_mul(v, 9) << 16 |
+                         (uint32_t)gf_mul(v, 13) << 8 | gf_mul(v, 11);
+    }
+    s_tables_ready = true;
 }
 
 static const uint8_t kRcon[11] = {
@@ -51,7 +74,7 @@ static uint8_t gf_mul(uint8_t a, uint8_t b) {
 }
 
 void aes128_set_key(AesKey *ctx, const uint8_t key[AES_KEY_SIZE]) {
-    build_inv_sbox();
+    build_tables();
     uint8_t *rk = ctx->round_keys;
     memcpy(rk, key, 16);
     for (int i = 4; i < 44; ++i) {
@@ -67,6 +90,16 @@ void aes128_set_key(AesKey *ctx, const uint8_t key[AES_KEY_SIZE]) {
         for (int j = 0; j < 4; ++j)
             rk[i * 4 + j] = (uint8_t)(rk[(i - 4) * 4 + j] ^ t[j]);
     }
+
+    for (uint32_t round = 0; round <= 10; ++round)
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint8_t *k = rk + (10 - round) * 16 + c * 4;
+            ctx->dec_keys[round * 4 + c] =
+                round == 0 || round == 10
+                    ? load_be32(k)
+                    : s_dec_table[kSbox[k[0]]] ^ ror32(s_dec_table[kSbox[k[1]]], 8) ^
+                          ror32(s_dec_table[kSbox[k[2]]], 16) ^ ror32(s_dec_table[kSbox[k[3]]], 24);
+        }
 }
 
 static void add_round_key(uint8_t s[16], const uint8_t *rk) {
@@ -104,35 +137,38 @@ void aes128_encrypt_block(const AesKey *ctx, const uint8_t in[16], uint8_t out[1
     memcpy(out, s, 16);
 }
 
-void aes128_decrypt_block(const AesKey *ctx, const uint8_t in[16], uint8_t out[16]) {
-    uint8_t s[16];
-    memcpy(s, in, 16);
-    add_round_key(s, ctx->round_keys + 10 * 16);
+static uint32_t dec_column(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    return s_dec_table[a >> 24] ^ ror32(s_dec_table[(b >> 16) & 0xFFu], 8) ^
+           ror32(s_dec_table[(c >> 8) & 0xFFu], 16) ^ ror32(s_dec_table[d & 0xFFu], 24);
+}
 
-    for (int round = 9; round >= 0; --round) {
-        // InvShiftRows (row r rotates right by r).
-        uint8_t t[16];
-        for (int c = 0; c < 4; ++c)
-            for (int r = 0; r < 4; ++r)
-                t[c * 4 + r] = s[((c - r + 4) % 4) * 4 + r];
-        memcpy(s, t, 16);
+static uint32_t dec_last_column(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    return (uint32_t)s_inv_sbox[a >> 24] << 24 | (uint32_t)s_inv_sbox[(b >> 16) & 0xFFu] << 16 |
+           (uint32_t)s_inv_sbox[(c >> 8) & 0xFFu] << 8 | s_inv_sbox[d & 0xFFu];
+}
 
-        for (int i = 0; i < 16; ++i) s[i] = s_inv_sbox[s[i]];
-
-        add_round_key(s, ctx->round_keys + round * 16);
-
-        if (round != 0) {
-            for (int c = 0; c < 4; ++c) {
-                uint8_t *col = s + c * 4;
-                uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
-                col[0] = (uint8_t)(gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9));
-                col[1] = (uint8_t)(gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13));
-                col[2] = (uint8_t)(gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11));
-                col[3] = (uint8_t)(gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14));
-            }
-        }
+static inline void decrypt_words(const uint32_t *rk, uint32_t s[4]) {
+    uint32_t s0 = s[0] ^ rk[0], s1 = s[1] ^ rk[1], s2 = s[2] ^ rk[2], s3 = s[3] ^ rk[3];
+    for (uint32_t round = 1; round < 10; ++round) {
+        rk += 4;
+        const uint32_t t0 = dec_column(s0, s3, s2, s1) ^ rk[0];
+        const uint32_t t1 = dec_column(s1, s0, s3, s2) ^ rk[1];
+        const uint32_t t2 = dec_column(s2, s1, s0, s3) ^ rk[2];
+        const uint32_t t3 = dec_column(s3, s2, s1, s0) ^ rk[3];
+        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
     }
-    memcpy(out, s, 16);
+    rk += 4;
+    s[0] = dec_last_column(s0, s3, s2, s1) ^ rk[0];
+    s[1] = dec_last_column(s1, s0, s3, s2) ^ rk[1];
+    s[2] = dec_last_column(s2, s1, s0, s3) ^ rk[2];
+    s[3] = dec_last_column(s3, s2, s1, s0) ^ rk[3];
+}
+
+void aes128_decrypt_block(const AesKey *ctx, const uint8_t in[16], uint8_t out[16]) {
+    uint32_t s[4];
+    for (int i = 0; i < 4; ++i) s[i] = load_be32(in + i * 4);
+    decrypt_words(ctx->dec_keys, s);
+    for (int i = 0; i < 4; ++i) store_be32(out + i * 4, s[i]);
 }
 
 void aes128_cbc_encrypt(const AesKey *ctx, const uint8_t iv[16],
@@ -149,14 +185,16 @@ void aes128_cbc_encrypt(const AesKey *ctx, const uint8_t iv[16],
 
 void aes128_cbc_decrypt(const AesKey *ctx, const uint8_t iv[16],
                         const uint8_t *in, uint8_t *out, uint32_t len) {
-    uint8_t prev[16];
-    memcpy(prev, iv, 16);
+    uint32_t prev[4];
+    for (int i = 0; i < 4; ++i) prev[i] = load_be32(iv + i * 4);
     for (uint32_t off = 0; off < len; off += 16) {
-        uint8_t cipher[16];
-        memcpy(cipher, in + off, 16);  // save in case in==out
-        aes128_decrypt_block(ctx, cipher, out + off);
-        for (int i = 0; i < 16; ++i) out[off + i] ^= prev[i];
-        memcpy(prev, cipher, 16);
+        uint32_t cipher[4], s[4];
+        for (int i = 0; i < 4; ++i) s[i] = cipher[i] = load_be32(in + off + i * 4);
+        decrypt_words(ctx->dec_keys, s);
+        for (int i = 0; i < 4; ++i) {
+            store_be32(out + off + i * 4, s[i] ^ prev[i]);
+            prev[i] = cipher[i];
+        }
     }
 }
 
