@@ -9,6 +9,12 @@
 
 // PowerPC interpreter over a guest context struct.
 
+#define PPC_MSR_EE 0x00008000u
+#define PPC_MSR_PR 0x00004000u
+#define PPC_MSR_FP 0x00002000u
+// MSR bits Broadway clears on exception entry.
+#define PPC_MSR_EXCEPTION_CLEAR 0x0004EF36u
+
 typedef struct {
     uint32_t gpr[32];
     union { uint64_t u; double d; } fpr[32];
@@ -29,11 +35,13 @@ typedef struct {
     uint32_t hid1;
     uint32_t hid2;
     uint32_t hid4;
+    uint32_t dmau;
+    uint32_t dmal;
     double   ps1[32];
     uint64_t timebase;
-    uint64_t timebase_host_ticks;
-    int32_t  decrementer;
-    uint64_t decrementer_host_ticks;
+    uint64_t timebase_anchor;
+    uint32_t decrementer;
+    uint64_t decrementer_anchor;
     bool     decrementer_armed;
     bool     decrementer_exception_pending;
 } PpcContext;
@@ -52,7 +60,10 @@ PpcInterpResult ppc_interp_step(PpcContext *ctx, uint32_t word);
 PpcInterpResult ppc_interp_run(PpcContext *ctx, uint32_t stop_pc,
                                uint32_t max_insts, uint32_t *executed);
 
+uint64_t ppc_timebase(const PpcContext *ctx);
+
 bool ppc_decrementer_pending(PpcContext *ctx);
+bool ppc_decrementer_deadline(const PpcContext *ctx, uint64_t *timebase);
 void ppc_decrementer_acknowledge_exception(PpcContext *ctx);
 
 // Self test

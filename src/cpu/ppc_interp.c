@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "cpu/ppc_interp.h"
+#include "cpu/guest_clock.h"
 #include "cpu/ppc_decode.h"
+#include "mem/wii_cp.h"
+#include "mem/wii_dirty.h"
 #include "mem/wii_memory.h"
 #include "mem/wii_mmio.h"
+#include "mem/wii_pe.h"
 
-#include <coreinit/time.h>
 #include <whb/log.h>
 
 #include <limits.h>
@@ -15,8 +18,7 @@
 
 // XER carry bit
 #define XER_CA 0x20000000u
-#define PPC_MSR_EE 0x00008000u
-#define PPC_MSR_PR 0x00004000u
+#define XER_IMPLEMENTED 0xE000FF7Fu  // bits a Broadway mtxer retains
 #define PPC_SYSTEMCALL_VECTOR 0x80000C00u
 
 #define PPC_SPR_XER   1u
@@ -35,12 +37,17 @@
 #define PPC_SPR_HID1  1009u
 #define PPC_SPR_HID2  920u
 #define PPC_SPR_HID4  1011u
-
-#define WII_TIMEBASE_HZ 60750000u
+#define PPC_SPR_PVR   287u
+#define PPC_SPR_DMAU  922u
+#define PPC_SPR_WPAR  921u
+#define PPC_SPR_DMAL  923u
+#define PPC_PVR_BROADWAY 0x00087102u
 
 static uint64_t guest_read(uint32_t ea, uint32_t size) {
     if (wii_ea_is_mmio(ea))
         return wii_mmio_read(ea, size);
+    if (wii_ea_is_efb(ea))
+        return wii_pe_efb_read(ea, size);
     switch (size) {
     case 1: return wii_read_u8(ea);
     case 2: return wii_read_u16(ea);
@@ -52,6 +59,13 @@ static uint64_t guest_read(uint32_t ea, uint32_t size) {
 static void guest_write(uint32_t ea, uint64_t value, uint32_t size) {
     if (wii_ea_is_mmio(ea)) {
         wii_mmio_write(ea, value, size);
+        return;
+    }
+    if (wii_ea_is_efb(ea)) {
+        // TODO: EFB access from the CPU
+        static bool logged;
+        if (!logged) WHBLogPrintf("efb: ignoring CPU writes, first at 0x%08X", ea);
+        logged = true;
         return;
     }
     switch (size) {
@@ -286,7 +300,7 @@ static bool exec_integer_x(PpcContext *c, const PpcInst *in) {
         else return false;
         return true;
     case 467:                                                 // mtspr
-        if (in->spr == PPC_SPR_XER) c->xer = s;
+        if (in->spr == PPC_SPR_XER) c->xer = s & XER_IMPLEMENTED;
         else if (in->spr == PPC_SPR_LR) c->lr = s;
         else if (in->spr == PPC_SPR_CTR) c->ctr = s;
         else return false;
@@ -314,42 +328,26 @@ static bool exec_integer_x(PpcContext *c, const PpcInst *in) {
     return true;
 }
 
-static uint64_t wii_timebase_ticks(uint64_t host_ticks) {
-    uint64_t host_hz = OSSecondsToTicks(1);
-    return (host_ticks / host_hz) * WII_TIMEBASE_HZ +
-           ((host_ticks % host_hz) * WII_TIMEBASE_HZ) / host_hz;
-}
-
-static uint64_t read_timebase(PpcContext *c) {
-    uint64_t host_now = (uint64_t)OSGetTime();
-    if (c->timebase_host_ticks == 0)
-        c->timebase_host_ticks = host_now;
-    return c->timebase + wii_timebase_ticks(host_now - c->timebase_host_ticks);
+uint64_t ppc_timebase(const PpcContext *c) {
+    return c->timebase + (guest_clock_timebase() - c->timebase_anchor);
 }
 
 static void write_timebase(PpcContext *c, uint64_t value) {
     c->timebase = value;
-    c->timebase_host_ticks = (uint64_t)OSGetTime();
+    c->timebase_anchor = guest_clock_timebase();
+}
+
+static uint32_t read_decrementer(PpcContext *c) {
+    return c->decrementer - (uint32_t)(guest_clock_timebase() - c->decrementer_anchor);
 }
 
 static void sync_decrementer(PpcContext *c) {
     if (!c->decrementer_armed)
         return;
-
-    uint64_t host_now = (uint64_t)OSGetTime();
-    uint64_t elapsed = host_now - c->decrementer_host_ticks;
-    uint64_t ticks = wii_timebase_ticks(elapsed);
-    if (ticks == 0)
+    if (guest_clock_timebase() - c->decrementer_anchor <= (uint64_t)c->decrementer)
         return;
-
-    c->decrementer_host_ticks = host_now;
-    if (ticks >= (uint32_t)c->decrementer) {
-        c->decrementer = -1;
-        c->decrementer_armed = false;
-        c->decrementer_exception_pending = true;
-        return;
-    }
-    c->decrementer -= (int32_t)ticks;
+    c->decrementer_armed = false;
+    c->decrementer_exception_pending = true;
 }
 
 bool ppc_decrementer_pending(PpcContext *c) {
@@ -357,8 +355,33 @@ bool ppc_decrementer_pending(PpcContext *c) {
     return c->decrementer_exception_pending;
 }
 
+bool ppc_decrementer_deadline(const PpcContext *c, uint64_t *timebase) {
+    if (!c->decrementer_armed)
+        return false;
+    *timebase = c->decrementer_anchor + c->decrementer + 1u;
+    return true;
+}
+
 void ppc_decrementer_acknowledge_exception(PpcContext *c) {
     c->decrementer_exception_pending = false;
+}
+
+// DMAU holds the memory address and high length bits. DMAL holds the cache address, direction,
+// and low length bits.
+static void locked_cache_dma(uint32_t dmau, uint32_t dmal) {
+    uint32_t lines = ((dmau & 0x1Fu) << 2) | ((dmal >> 2) & 3u);
+    if (lines == 0)
+        lines = 128;
+    void *memory = wii_mem_range(dmau & ~0x1Fu, lines * 32u);
+    void *cache = wii_mem_range(dmal & ~0x1Fu, lines * 32u);
+    if (!memory || !cache)
+        return;
+    if (dmal & 0x10u) {
+        memcpy(cache, memory, lines * 32u);
+    } else {
+        memcpy(memory, cache, lines * 32u);
+        wii_dirty_mark(dmau & ~0x1Fu, lines * 32u);
+    }
 }
 
 static uint32_t read_spr(PpcContext *c, uint32_t spr) {
@@ -366,17 +389,20 @@ static uint32_t read_spr(PpcContext *c, uint32_t spr) {
     case PPC_SPR_XER:  return c->xer;
     case PPC_SPR_DEC:
         sync_decrementer(c);
-        return (uint32_t)c->decrementer;
+        return read_decrementer(c);
     case PPC_SPR_LR:   return c->lr;
     case PPC_SPR_CTR:  return c->ctr;
     case PPC_SPR_SRR0: return c->srr0;
     case PPC_SPR_SRR1: return c->srr1;
-    case PPC_SPR_TBL:  return (uint32_t)read_timebase(c);
-    case PPC_SPR_TBU:  return (uint32_t)(read_timebase(c) >> 32);
+    case PPC_SPR_TBL:  return (uint32_t)ppc_timebase(c);
+    case PPC_SPR_TBU:  return (uint32_t)(ppc_timebase(c) >> 32);
     case PPC_SPR_HID0: return c->hid0;
     case PPC_SPR_HID1: return c->hid1;
     case PPC_SPR_HID2: return c->hid2;
     case PPC_SPR_HID4: return c->hid4;
+    case PPC_SPR_PVR:  return PPC_PVR_BROADWAY;
+    case PPC_SPR_DMAU: return c->dmau;
+    case PPC_SPR_DMAL: return c->dmal;
     default:
         if (spr >= PPC_SPR_SPRG0 && spr < PPC_SPR_SPRG0 + 4u)
             return c->sprg[spr - PPC_SPR_SPRG0];
@@ -388,11 +414,11 @@ static uint32_t read_spr(PpcContext *c, uint32_t spr) {
 
 static void write_spr(PpcContext *c, uint32_t spr, uint32_t value) {
     switch (spr) {
-    case PPC_SPR_XER:  c->xer = value; return;
+    case PPC_SPR_XER:  c->xer = value & XER_IMPLEMENTED; return;
     case PPC_SPR_DEC:
-        c->decrementer = (int32_t)value;
-        c->decrementer_host_ticks = (uint64_t)OSGetTime();
-        c->decrementer_armed = c->decrementer >= 0;
+        c->decrementer = value;
+        c->decrementer_anchor = guest_clock_timebase();
+        c->decrementer_armed = (int32_t)value >= 0;
         c->decrementer_exception_pending = false;
         return;
     case PPC_SPR_LR:   c->lr = value; return;
@@ -403,13 +429,20 @@ static void write_spr(PpcContext *c, uint32_t spr, uint32_t value) {
     case PPC_SPR_HID1: c->hid1 = value; return;
     case PPC_SPR_HID2: c->hid2 = value; return;
     case PPC_SPR_HID4: c->hid4 = value; return;
+    case PPC_SPR_DMAU: c->dmau = value; return;
+    case PPC_SPR_DMAL:
+        c->dmal = value & ~2u;
+        if (value & 2u)
+            locked_cache_dma(c->dmau, value);
+        return;
+    case PPC_SPR_WPAR: wii_cp_reset_pipe(); return;
     case PPC_SPR_TBL_W: {
-        uint64_t tb = read_timebase(c);
+        uint64_t tb = ppc_timebase(c);
         write_timebase(c, (tb & 0xFFFFFFFF00000000ull) | value);
         return;
     }
     case PPC_SPR_TBU_W: {
-        uint64_t tb = read_timebase(c);
+        uint64_t tb = ppc_timebase(c);
         write_timebase(c, ((uint64_t)value << 32) | (uint32_t)tb);
         return;
     }
@@ -426,7 +459,7 @@ static bool exec_system(PpcContext *c, const PpcInst *in, uint32_t *next) {
     if (in->primary == 17) {  // sc
         c->srr0 = c->pc + 4u;
         c->srr1 = c->msr;
-        c->msr &= ~(PPC_MSR_EE | PPC_MSR_PR);
+        c->msr &= ~PPC_MSR_EXCEPTION_CLEAR;
         *next = PPC_SYSTEMCALL_VECTOR;
         return true;
     }
@@ -461,7 +494,7 @@ static bool exec_system(PpcContext *c, const PpcInst *in, uint32_t *next) {
     if (in->xo == 1014) { // dcbz / dcbz_l
         uint32_t ea = ((in->ra == 0) ? 0 : c->gpr[in->ra]) + c->gpr[in->rb];
         ea &= ~31u;
-        if ((ea & WII_FASTMEM_MASK) < WII_DCBZ_LOW_CACHE_SIZE)
+        if (ea < WII_LC_EA && (ea & WII_FASTMEM_MASK) < WII_DCBZ_LOW_CACHE_SIZE)
             return true;
         for (uint32_t i = 0; i < 32; ++i)
             wii_write_u8(ea + i, 0);
@@ -500,9 +533,11 @@ static bool exec_system(PpcContext *c, const PpcInst *in, uint32_t *next) {
         return true;
     case 54:   // dcbst
     case 86:   // dcbf
+    case 470:  // dcbi
+        wii_dirty_mark(((in->ra == 0) ? 0 : c->gpr[in->ra]) + c->gpr[in->rb], 1u);
+        return true;
     case 246:  // dcbtst
     case 278:  // dcbt
-    case 470:  // dcbi
     case 758:  // dcba
     case 982:  // icbi
         return true;
@@ -520,11 +555,25 @@ static bool exec_fp(PpcContext *c, const PpcInst *in) {
     // op63 move/convert forms use the full 10-bit extended opcode.
     if (in->primary == 63) {
         switch ((in->raw >> 1) & 0x3FF) {
+        case 0:                                                      // fcmpu
+        case 32:                                                     // fcmpo
+            set_cr_field(c, (in->raw >> 23) & 7,
+                         isnan(a) || isnan(b) ? 1u : a < b ? 8u : a > b ? 4u : 2u);
+            return true;
         case 72:  c->fpr[in->rd].d =  b;        return true;  // fmr
         case 40:  c->fpr[in->rd].d = -b;        return true;  // fneg
         case 264: c->fpr[in->rd].d = (b < 0) ? -b : b; return true;  // fabs
         case 136: c->fpr[in->rd].d = (b < 0) ? b : -b; return true;  // fnabs
         case 12:  c->fpr[in->rd].d = (double)(float)b; return true;  // frsp
+        case 14:                                                     // fctiw
+        case 15: {                                                   // fctiwz
+            const double whole = ((in->raw >> 1) & 1u) ? trunc(b) : rint(b);
+            const int32_t v = isnan(b) || whole <= -2147483648.0 ? INT_MIN
+                            : whole >= 2147483647.0 ? INT_MAX : (int32_t)whole;
+            const uint64_t high = v == 0 && signbit(b) ? 0xFFF80001u : 0xFFF80000u;
+            c->fpr[in->rd].u = high << 32 | (uint32_t)v;
+            return true;
+        }
         default: break;
         }
     }
@@ -539,9 +588,12 @@ static bool exec_fp(PpcContext *c, const PpcInst *in) {
     case 28: r = a * frc - b;      break;  // fmsub(s)
     case 31: r = -(a * frc + b);   break;  // fnmadd(s)
     case 30: r = -(a * frc - b);   break;  // fnmsub(s)
+    case 23: c->fpr[in->rd].d = a >= 0.0 ? frc : b; return true;  // fsel
     default: return false;
     }
     c->fpr[in->rd].d = single ? (double)(float)r : r;
+    if (single)
+        c->ps1[in->rd] = c->fpr[in->rd].d;
     return true;
 }
 
@@ -600,6 +652,8 @@ static bool exec_mem(PpcContext *c, const PpcInst *in) {
         if (in->is_fp_mem) {
             if (in->mem_size == 8) {
                 guest_write(ea, c->fpr[in->rd].u, 8);
+            } else if (in->primary == 31 && in->xo == 983) {   // stfiwx stores the raw low word
+                guest_write(ea, (uint32_t)c->fpr[in->rd].u, 4);
             } else {
                 float f = (float)c->fpr[in->rd].d;
                 uint32_t bits; memcpy(&bits, &f, 4);
@@ -840,6 +894,7 @@ PpcInterpResult ppc_interp_step(PpcContext *ctx, uint32_t word) {
     if (!ok)
         return PPC_INTERP_ILLEGAL;
     ctx->pc = next;
+    guest_clock_advance(1);
     return PPC_INTERP_STOP;
 }
 
@@ -994,10 +1049,11 @@ bool ppc_interp_selftest(void) {
                      ctx.decrementer_armed, ctx.gpr[4]);
         return false;
     }
-    ctx.decrementer = -1;
-    ctx.decrementer_armed = false;
-    ctx.decrementer_exception_pending = true;
-    if (!ppc_decrementer_pending(&ctx)) {
+    ctx.decrementer = 0;
+    ctx.decrementer_anchor = guest_clock_timebase();
+    ctx.decrementer_armed = true;
+    guest_clock_advance(GUEST_CLOCK_TB_DIVISOR);
+    if (!ppc_decrementer_pending(&ctx) || (int32_t)read_decrementer(&ctx) >= 0) {
         WHBLogPrint("ppc_interp: decrementer did not become pending");
         return false;
     }

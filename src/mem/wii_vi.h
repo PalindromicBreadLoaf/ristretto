@@ -15,6 +15,9 @@
 // 16-bit register offsets from the VI base
 #define WII_VI_VERTICAL_TIMING   0x00u
 #define WII_VI_CONTROL           0x02u
+#define WII_VI_HORIZONTAL_TIMING 0x04u
+#define WII_VI_BLANK_ODD         0x0Cu
+#define WII_VI_BLANK_EVEN        0x10u
 #define WII_VI_FB_LEFT_TOP_HI    0x1Cu   // XFB top field
 #define WII_VI_FB_LEFT_BOTTOM_HI 0x24u   // XFB bottom field
 #define WII_VI_VERTICAL_BEAM_POS 0x2Cu
@@ -23,6 +26,8 @@
 #define WII_VI_DISPLAY_INT_1     0x34u
 #define WII_VI_DISPLAY_INT_2     0x38u
 #define WII_VI_DISPLAY_INT_3     0x3Cu
+
+#define WII_VI_CLOCK             0x6Cu
 
 #define WII_VI_NUM_DISPLAY_INT   4u
 
@@ -40,10 +45,11 @@ uint32_t wii_vi_current_xfb(void);
 uint32_t wii_vi_xfb_top(void);
 uint32_t wii_vi_xfb_bottom(void);
 
-// Advance one field/retrace.
-bool wii_vi_tick_vblank(void);
+// Lines of picture per frame.
+uint32_t wii_vi_active_lines(void);
 
-// Advance scan fields according to elapsed host time.
+void wii_vi_next_field(void);
+
 void wii_vi_update(void);
 
 // True while any display interrupt is asserted and unmasked.
