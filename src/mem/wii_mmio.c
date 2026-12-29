@@ -4,7 +4,11 @@
 #include "mem/wii_mmio.h"
 
 #include "audio/wii_audio.h"
+#include "cpu/guest_clock.h"
 #include "ios/ios_ipc.h"
+#include "mem/wii_cp.h"
+#include "mem/wii_exi.h"
+#include "mem/wii_memory.h"
 #include "mem/wii_pe.h"
 #include "mem/wii_si.h"
 #include "mem/wii_vi.h"
@@ -13,7 +17,16 @@
 
 // Completed IOS command blocks waiting to be presented.
 #define IPC_REPLY_QUEUE_CAP 32u
-static uint32_t s_reply_queue[IPC_REPLY_QUEUE_CAP];
+#define IPC_REPLY_CYCLES (2700u * GUEST_CLOCK_TB_DIVISOR)
+
+#define IOS_START_CYCLES (2600000u * GUEST_CLOCK_TB_DIVISOR)
+#define ACKNOWLEDGEMENT  0u
+#define IPC_COMMAND_REPLY 8u
+
+static struct {
+    uint32_t block;
+    uint64_t due;
+} s_reply_queue[IPC_REPLY_QUEUE_CAP];
 static uint32_t s_reply_head;
 static uint32_t s_reply_count;
 
@@ -23,8 +36,6 @@ static uint8_t  s_wgp[WGP_CAP];
 static uint32_t s_wgp_len;
 static uint64_t s_wgp_bytes_written;
 static uint32_t s_wgp_bytes_dropped;
-static WiiWgpSink s_wgp_sink;
-static void *s_wgp_sink_user;
 
 // Latched Hollywood IPC mailbox state.
 static uint32_t s_ipc_msg;
@@ -37,9 +48,11 @@ static uint32_t s_pi_int_mask;
 static uint32_t pi_int_cause(void) {
     uint32_t cause = 0;
     if (wii_si_irq_pending()) cause |= WII_MMIO_PI_SI;
+    if (wii_exi_irq_pending()) cause |= WII_MMIO_PI_EXI;
     if (wii_audio_ai_irq_pending()) cause |= WII_MMIO_PI_AI;
     if (wii_audio_dsp_irq_pending()) cause |= WII_MMIO_PI_DSP;
     if (wii_vi_irq_pending()) cause |= WII_MMIO_PI_VI;
+    if (wii_cp_irq_pending()) cause |= WII_MMIO_PI_CP;
     cause |= wii_pe_irq_cause();
     if (((s_ipc_status & WII_MMIO_IPC_CTRL_Y1) &&
          (s_ipc_interrupt_enable & WII_MMIO_IPC_CTRL_IY1)) ||
@@ -52,28 +65,46 @@ static uint32_t pi_int_cause(void) {
 static void ipc_reply_drain(void) {
     if (s_reply_count == 0 || (s_ipc_status & WII_MMIO_IPC_CTRL_Y1))
         return;
-    s_ipc_arm_msg = s_reply_queue[s_reply_head];
+    if (guest_clock_cycles() < s_reply_queue[s_reply_head].due) {
+        guest_clock_set_ipc_reply(s_reply_queue[s_reply_head].due);
+        return;
+    }
+    const uint32_t block = s_reply_queue[s_reply_head].block;
     s_reply_head = (s_reply_head + 1u) % IPC_REPLY_QUEUE_CAP;
     --s_reply_count;
+    if (block == ACKNOWLEDGEMENT) {
+        s_ipc_status |= WII_MMIO_IPC_CTRL_Y2;
+        return;
+    }
+    s_ipc_arm_msg = block;
     s_ipc_status |= WII_MMIO_IPC_CTRL_Y1;
     s_ipc_stats.replies++;
 }
 
-static void ipc_reply_enqueue(uint32_t block) {
+static void ipc_reply_enqueue(uint32_t block, uint32_t delay) {
     if (s_reply_count >= IPC_REPLY_QUEUE_CAP)
         return;  // guest is not draining; drop rather than corrupt the ring
+    if (block != ACKNOWLEDGEMENT) {
+        wii_write_u32(block + 0x08u, wii_read_u32(block));
+        wii_write_u32(block, IPC_COMMAND_REPLY);
+    }
     uint32_t tail = (s_reply_head + s_reply_count) % IPC_REPLY_QUEUE_CAP;
-    s_reply_queue[tail] = block;
+    s_reply_queue[tail].block = block;
+    s_reply_queue[tail].due = guest_clock_cycles() + delay;
     ++s_reply_count;
 }
 
 void wii_mmio_ipc_post_reply(uint32_t cmd_block_ea) {
-    ipc_reply_enqueue(cmd_block_ea);
+    ipc_reply_enqueue(cmd_block_ea, 0);
+    ipc_reply_drain();
+}
+
+void wii_mmio_ipc_update(void) {
     ipc_reply_drain();
 }
 
 bool wii_mmio_ipc_reply_free(void) {
-    return !(s_ipc_status & WII_MMIO_IPC_CTRL_Y1);
+    return !(s_ipc_status & WII_MMIO_IPC_CTRL_Y1) && s_reply_count == 0;
 }
 
 void wii_mmio_reset(void) {
@@ -89,9 +120,21 @@ void wii_mmio_reset(void) {
     s_reply_count = 0;
     s_pi_int_mask = 0;
     wii_audio_reset();
+    wii_cp_reset();
+    wii_exi_reset();
     wii_pe_reset();
     wii_si_reset();
     wii_vi_reset();
+}
+
+void wii_mmio_wgp_write(const uint8_t *bytes, uint32_t len) {
+    const uint32_t room = WGP_CAP - s_wgp_len;
+    const uint32_t kept = len < room ? len : room;
+    memcpy(s_wgp + s_wgp_len, bytes, kept);
+    s_wgp_len += kept;
+    s_wgp_bytes_written += len;
+    s_wgp_bytes_dropped += len - kept;
+    wii_cp_gather(bytes, len);
 }
 
 static void wgp_append(uint64_t value, uint32_t size) {
@@ -100,19 +143,9 @@ static void wgp_append(uint64_t value, uint32_t size) {
         s_wgp_bytes_dropped += size;
         return;
     }
-
-    for (uint32_t i = 0; i < size; ++i) {
-        uint32_t shift = (size - 1 - i) * 8;
-        bytes[i] = (uint8_t)(value >> shift);
-        s_wgp_bytes_written++;
-        if (s_wgp_len >= WGP_CAP)
-            s_wgp_bytes_dropped++;
-        else
-            s_wgp[s_wgp_len++] = bytes[i];
-    }
-
-    if (s_wgp_sink)
-        s_wgp_sink(s_wgp_sink_user, bytes, size);
+    for (uint32_t i = 0; i < size; ++i)
+        bytes[i] = (uint8_t)(value >> ((size - 1 - i) * 8));
+    wii_mmio_wgp_write(bytes, size);
 }
 
 void wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size) {
@@ -124,12 +157,20 @@ void wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size) {
         wii_vi_write(ea - WII_VI_BASE, (uint32_t)value, size);
         return;
     }
+    if (wii_cp_is_mmio(ea)) {
+        wii_cp_write(ea, (uint32_t)value, size);
+        return;
+    }
     if (wii_ea_is_pe(ea)) {
         wii_pe_write(ea - WII_PE_BASE, (uint32_t)value, size);
         return;
     }
     if (wii_audio_is_mmio(ea)) {
         wii_audio_write(ea, (uint32_t)value, size);
+        return;
+    }
+    if (wii_exi_is_mmio(ea)) {
+        wii_exi_write(ea, (uint32_t)value, size);
         return;
     }
     if (wii_si_is_mmio(ea)) {
@@ -158,8 +199,14 @@ void wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size) {
             int32_t rc = ios_ipc_dispatch(s_ipc_msg);
             s_ipc_stats.requests++;
             s_ipc_status |= WII_MMIO_IPC_CTRL_Y2;
-            if (rc != IOS_IPC_ASYNC) {
-                ipc_reply_enqueue(s_ipc_msg);
+            if (rc == IOS_IPC_RESTART) {
+                s_reply_count = 0;
+                s_ipc_arm_msg = 0;
+                s_ipc_status &= ~WII_MMIO_IPC_CTRL_Y1;
+                ipc_reply_enqueue(ACKNOWLEDGEMENT, IOS_START_CYCLES);
+                ipc_reply_drain();
+            } else if (rc != IOS_IPC_ASYNC) {
+                ipc_reply_enqueue(s_ipc_msg, IPC_REPLY_CYCLES);
                 ipc_reply_drain();
             }
         }
@@ -172,10 +219,14 @@ void wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size) {
 uint32_t wii_mmio_read(uint32_t ea, uint32_t size) {
     if (wii_ea_is_vi(ea))
         return wii_vi_read(ea - WII_VI_BASE, size);
+    if (wii_cp_is_mmio(ea))
+        return wii_cp_read(ea, size);
     if (wii_ea_is_pe(ea))
         return wii_pe_read(ea - WII_PE_BASE, size);
     if (wii_audio_is_mmio(ea))
         return wii_audio_read(ea, size);
+    if (wii_exi_is_mmio(ea))
+        return wii_exi_read(ea, size);
     if (wii_si_is_mmio(ea))
         return wii_si_read(ea, size);
     if (ea == WII_MMIO_PI_INTSR)
@@ -199,11 +250,6 @@ bool wii_mmio_irq_pending(void) {
     return (wii_mmio_irq_cause() & s_pi_int_mask) != 0;
 }
 
-void wii_mmio_set_wgp_sink(WiiWgpSink sink, void *user) {
-    s_wgp_sink = sink;
-    s_wgp_sink_user = user;
-}
-
 const uint8_t *wii_mmio_wgp_data(uint32_t *len) {
     if (len)
         *len = s_wgp_len;
@@ -222,22 +268,7 @@ WiiIpcStats wii_mmio_ipc_stats(void) {
     return s_ipc_stats;
 }
 
-typedef struct {
-    uint8_t bytes[8];
-    uint32_t len;
-} WgpTestSink;
-
-static void wgp_test_sink(void *user, const uint8_t *bytes, uint32_t len) {
-    WgpTestSink *sink = user;
-    if (sink->len + len > sizeof(sink->bytes))
-        return;
-    memcpy(sink->bytes + sink->len, bytes, len);
-    sink->len += len;
-}
-
 bool wii_mmio_selftest(void) {
-    WgpTestSink sink = {0};
-    wii_mmio_set_wgp_sink(wgp_test_sink, &sink);
     wii_mmio_reset();
     wii_mmio_write(WII_MMIO_WGP_EA, 0x11223344u, 4);
     wii_mmio_write(WII_MMIO_WGP_EA, 0xAABBu, 2);
@@ -245,12 +276,10 @@ bool wii_mmio_selftest(void) {
     uint32_t captured = 0;
     const uint8_t *data = wii_mmio_wgp_data(&captured);
     WiiWgpStats stats = wii_mmio_wgp_stats();
-    bool ok = sink.len == 6 && captured == 6 && stats.bytes_written == 6 &&
+    bool ok = captured == 6 && stats.bytes_written == 6 &&
               stats.bytes_captured == 6 && stats.bytes_dropped == 0 &&
-              memcmp(data, "\x11\x22\x33\x44\xAA\xBB", 6) == 0 &&
-              memcmp(sink.bytes, data, 6) == 0;
+              memcmp(data, "\x11\x22\x33\x44\xAA\xBB", 6) == 0;
 
-    wii_mmio_set_wgp_sink(NULL, NULL);
     wii_mmio_reset();
 
     if (!wii_pe_selftest())
@@ -267,7 +296,7 @@ bool wii_mmio_selftest(void) {
     uint32_t di0 = (1u << 28) | (240u << 16);
     wii_mmio_write(WII_VI_BASE + WII_VI_DISPLAY_INT_0, di0, 4);
     wii_mmio_write(WII_MMIO_PI_INTMR, WII_MMIO_PI_VI, 4);
-    wii_vi_tick_vblank();
+    wii_vi_next_field();
     if (!(wii_mmio_read(WII_MMIO_PI_INTSR, 4) & WII_MMIO_PI_VI) ||
         !wii_mmio_irq_pending()) {
         wii_mmio_reset();
@@ -278,11 +307,20 @@ bool wii_mmio_selftest(void) {
     const uint32_t ipc_int_en = WII_MMIO_IPC_CTRL_IY1 | WII_MMIO_IPC_CTRL_IY2;
     wii_mmio_write(WII_MMIO_IPC_PPCCTRL, ipc_int_en, 4);
     wii_mmio_write(WII_MMIO_PI_INTMR, WII_MMIO_PI_IPC, 4);
+    wii_write_u32(0x90000000u, 2u);
+    wii_write_u32(0x90000008u, 7u);
     wii_mmio_write(WII_MMIO_IPC_PPCMSG, 0x90000000u, 4);
     wii_mmio_write(WII_MMIO_IPC_PPCCTRL, ipc_int_en | WII_MMIO_IPC_CTRL_X1, 4);
 
+    if (wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y1) {
+        wii_mmio_reset();
+        return false;
+    }
+    guest_clock_advance(IPC_REPLY_CYCLES);
+
     WiiIpcStats ipc = wii_mmio_ipc_stats();
     if (wii_mmio_read(WII_MMIO_IPC_ARMMSG, 4) != 0x90000000u ||
+        wii_read_u32(0x90000000u) != IPC_COMMAND_REPLY || wii_read_u32(0x90000008u) != 2u ||
         !(wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y1) ||
         !(wii_mmio_read(WII_MMIO_IPC_PPCCTRL, 4) & WII_MMIO_IPC_CTRL_Y2) ||
         !(wii_mmio_read(WII_MMIO_PI_INTSR, 4) & WII_MMIO_PI_IPC) ||

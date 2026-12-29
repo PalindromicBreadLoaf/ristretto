@@ -20,11 +20,13 @@
 #define WII_MMIO_PI_INTSR  0xCC003000u
 #define WII_MMIO_PI_INTMR  0xCC003004u
 #define WII_MMIO_PI_SI     0x00000008u
+#define WII_MMIO_PI_EXI    0x00000010u
 #define WII_MMIO_PI_AI     0x00000020u
 #define WII_MMIO_PI_DSP    0x00000040u
 #define WII_MMIO_PI_VI     0x00000100u
 #define WII_MMIO_PI_PE_TOKEN  0x00000200u
 #define WII_MMIO_PI_PE_FINISH 0x00000400u
+#define WII_MMIO_PI_CP     0x00000800u
 #define WII_MMIO_PI_IPC    0x00004000u
 
 // Hollywood IPC registers the guest pokes to signal Starlet.
@@ -36,8 +38,6 @@
 #define WII_MMIO_IPC_CTRL_Y1  0x00000004u   // IOS reply pending
 #define WII_MMIO_IPC_CTRL_IY1 0x00000010u   // IOS reply interrupt enable
 #define WII_MMIO_IPC_CTRL_IY2 0x00000020u   // IOS request acknowledgement interrupt enable
-
-typedef void (*WiiWgpSink)(void *user, const uint8_t *bytes, uint32_t len);
 
 typedef struct {
     uint64_t bytes_written;
@@ -65,14 +65,15 @@ void wii_mmio_reset(void);
 void     wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size);
 uint32_t wii_mmio_read(uint32_t ea, uint32_t size);
 
+void wii_mmio_wgp_write(const uint8_t *bytes, uint32_t len);
+
 bool wii_mmio_irq_pending(void);
 uint32_t wii_mmio_irq_cause(void);
 
+void wii_mmio_ipc_update(void);
+
 void wii_mmio_ipc_post_reply(uint32_t cmd_block_ea);
 bool wii_mmio_ipc_reply_free(void);
-
-// Receive every write-gather byte sequence synchronously.
-void wii_mmio_set_wgp_sink(WiiWgpSink sink, void *user);
 
 // The diagnostic write-gather prefix captured since the last reset.
 const uint8_t *wii_mmio_wgp_data(uint32_t *len);
