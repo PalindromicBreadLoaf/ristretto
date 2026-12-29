@@ -222,7 +222,7 @@ void gx_thread_end_drawing(void) {
 static void begin_guest(void *user) {
     begin_drawing(user);
     if (!s_gx.guest) return;
-    WHBLogPrintf("gx_peek selftest: %s", gx_peek_start(&s_submit.draw) ? "PASS" : "FAIL");
+    gx_peek_start(&s_submit.draw);
     if (!gpu_load_start()) WHBLogPrint("gpu_load: thread creation failed");
 }
 

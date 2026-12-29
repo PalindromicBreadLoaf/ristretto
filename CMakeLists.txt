@@ -93,6 +93,12 @@ add_executable(ristretto
     src/ui/wii_look.c
 )
 
+option(RISTRETTO_DEBUG "Provide additional debug information and network logging" OFF)
+if(RISTRETTO_DEBUG)
+    target_sources(ristretto PRIVATE src/selftest.c)
+    target_compile_definitions(ristretto PRIVATE RISTRETTO_DEBUG)
+endif()
+
 target_include_directories(ristretto PRIVATE src)
 
 set(RISTRETTO_EFB_SCALE 1 CACHE STRING "Internal render resolution (must be a multiple of 640x528)")

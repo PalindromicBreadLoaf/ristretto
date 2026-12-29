@@ -223,6 +223,19 @@ uint32_t gx_peek_read(uint32_t ea) {
     return shot ? read_pixel(shot, x, y, depth) : 0;
 }
 
+static void clear_all(void) {
+    const GXClearState blank = {.rect = {.width = GX_EFB_WIDTH, .height = GX_EFB_HEIGHT}, .depth = 1.0f,
+                                .color_enable = true, .alpha_enable = true, .depth_enable = true};
+    gx_efb_clear(&s_peek.draw->efb, &blank);
+    gx_draw_release_context(s_peek.draw);
+    for (uint32_t i = 0; i < SITES; ++i) {
+        s_peek.site[i].unread = 0;
+        s_peek.site[i].used = false;
+        for (uint32_t s = 0; s < SHOTS; ++s) s_peek.site[i].shot[s].serial = 0;
+    }
+}
+
+#ifdef RISTRETTO_DEBUG
 // Clear the EFB to known values and read them back.
 static bool selftest(void) {
     static const uint32_t z = 0x123456u;
@@ -257,22 +270,17 @@ static bool selftest(void) {
          compress_z16(0x123456u, 0) == 0x1234u;
     if (!ok) WHBLogPrintf("gx_peek: colour=%08X depth=%06X", got_color, got_depth);
 
-    const GXClearState blank = {.rect = known.rect, .depth = 1.0f, .color_enable = true,
-                                .alpha_enable = true, .depth_enable = true};
-    gx_efb_clear(efb, &blank);
-    gx_draw_release_context(s_peek.draw);
-    for (uint32_t i = 0; i < SITES; ++i) {
-        s_peek.site[i].unread = 0;
-        s_peek.site[i].used = false;
-        for (uint32_t s = 0; s < SHOTS; ++s) s_peek.site[i].shot[s].serial = 0;
-    }
     return ok;
 }
+#endif
 
-bool gx_peek_start(GXDrawPipeline *draw) {
-    if (!draw || !draw->live) return false;
+void gx_peek_start(GXDrawPipeline *draw) {
+    if (!draw || !draw->live) return;
     s_peek.draw = draw;
-    return selftest();
+#ifdef RISTRETTO_DEBUG
+    WHBLogPrintf("gx_peek selftest: %s", selftest() ? "PASS" : "FAIL");
+#endif
+    clear_all();
 }
 
 void gx_peek_shutdown(void) {

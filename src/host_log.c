@@ -117,9 +117,11 @@ static int writer(int argc, void *argv) {
 bool host_log_start(const char *path) {
     OSInitMutex(&s_log.lock);
     s_log.stop = false;
+#ifdef RISTRETTO_DEBUG
     s_log.socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     const int on = 1;
     if (s_log.socket >= 0) setsockopt(s_log.socket, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+#endif
     s_log.file = path ? fopen(path, "w") : NULL;
     if (!OSCreateThread(&s_thread, writer, 0, NULL, s_stack + sizeof s_stack, sizeof s_stack, PRIORITY,
                         (OSThreadAttributes)(1u << CORE)))
