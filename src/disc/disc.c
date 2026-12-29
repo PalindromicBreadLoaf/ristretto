@@ -5,8 +5,10 @@
 
 #include "disc/disc.h"
 
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/types.h>
 
 // Ticket field offsets from the packed IOS ticket layout:
@@ -17,6 +19,8 @@
 #define PART_TMD_OFF_ADDR  0x2A8  // >>2-encoded offset of the partition TMD
 #define PART_DATA_OFF_ADDR 0x2B8  // >>2-encoded offset of the partition's data
 #define TMD_SYSTEM_VERSION 0x184
+
+#define BOUNCE_SIZE        0x8000u
 
 #define WBFS_MAGIC              0x57424653u
 #define WBFS_HEADER_SIZE        12u
@@ -30,6 +34,10 @@ static const uint8_t kWiiCommonKey[16] = {
     0xeb, 0xe4, 0x2a, 0x22, 0x5e, 0x85, 0x93, 0xe4,
     0x48, 0xd9, 0xc5, 0x45, 0x73, 0x81, 0xaa, 0xf7,
 };
+
+#define PART_FST_ADDR 0x424u
+#define FST_ENTRY     12u
+#define FST_LIMIT     (8u * 1024u * 1024u)
 
 static uint32_t be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -129,7 +137,7 @@ static bool disc_configure_wbfs(Disc *d) {
     return true;
 }
 
-bool disc_read_raw(Disc *d, uint64_t offset, void *buf, uint32_t len) {
+static bool read_raw(Disc *d, uint64_t offset, void *buf, uint32_t len) {
     if (offset > d->size || len > d->size - offset) return false;
     if (!d->is_wbfs) return disc_read_backing(d, offset, buf, len);
 
@@ -147,6 +155,20 @@ bool disc_read_raw(Disc *d, uint64_t offset, void *buf, uint32_t len) {
             !disc_read_backing(d, (uint64_t)wlba * sector_size + in_block, out, count))
             return false;
 
+        out += count;
+        offset += count;
+        len -= count;
+    }
+    return true;
+}
+
+bool disc_read_raw(Disc *d, uint64_t offset, void *buf, uint32_t len) {
+    if (!d->bounce) d->bounce = memalign(0x40, BOUNCE_SIZE);
+    if (!d->bounce) return false;
+    for (uint8_t *out = buf; len;) {
+        const uint32_t count = len < BOUNCE_SIZE ? len : BOUNCE_SIZE;
+        if (!read_raw(d, offset, d->bounce, count)) return false;
+        memcpy(out, d->bounce, count);
         out += count;
         offset += count;
         len -= count;
@@ -190,6 +212,7 @@ bool disc_open_memory(Disc *d, const uint8_t *image, uint64_t size) {
 
 static bool disc_add_backing_file(Disc *d, FILE *file, uint64_t size) {
     if (d->backing_count == DISC_MAX_BACKING_FILES) return false;
+    setvbuf(file, NULL, _IONBF, 0);
     const uint32_t i = d->backing_count++;
     d->backing_files[i] = file;
     d->backing_base[i] = d->backing_size;
@@ -249,6 +272,13 @@ void disc_close(Disc *d) {
     for (uint32_t i = 0; i < d->backing_count; ++i)
         if (d->backing_files[i]) fclose(d->backing_files[i]);
     free(d->wbfs_wlba);
+    free(d->raw_run);
+    free(d->plain_run);
+    d->raw_run = NULL;
+    d->plain_run = NULL;
+    free(d->bounce);
+    d->bounce = NULL;
+    d->run_count = 0;
     d->file = NULL;
     d->mem = NULL;
     d->backing_count = 0;
@@ -259,6 +289,23 @@ void disc_close(Disc *d) {
     d->wbfs_block_count = 0;
     d->valid = false;
     d->part_open = false;
+}
+
+bool disc_summarise(const char *path, DiscSummary *out) {
+    uint8_t header[0x60];
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fread(header, 1, sizeof header, f) == sizeof header;
+    if (ok && be32(header) == WBFS_MAGIC)
+        ok = header[8] <= WBFS_MAX_SECTOR_SHIFT && fseek(f, 1l << header[8], SEEK_SET) == 0 &&
+             fread(header, 1, sizeof header, f) == sizeof header;
+    fclose(f);
+    if (!ok || be32(header + 0x18) != WII_DISC_MAGIC) return false;
+    memcpy(out->game_id, header, 6);
+    out->game_id[6] = 0;
+    memcpy(out->title, header + 0x20, 64);
+    out->title[64] = 0;
+    return true;
 }
 
 bool disc_is_wbfs(const Disc *d) {
@@ -323,44 +370,107 @@ bool disc_open_partition(Disc *d, uint64_t part_offset) {
     if (data_offset > UINT64_MAX - part_offset)
         return false;
 
+    d->run_count = 0;
     d->part_offset = part_offset;
     d->part_data = part_offset + data_offset;
+    d->part_title_id = (uint64_t)be32(title_id) << 32 | be32(title_id + 4);
     d->part_ios_version = be32(ios_title_id + 4);
     d->part_open = true;
     return true;
 }
 
-// Cluster scratch
-static uint8_t s_cluster[DISC_BLOCK_TOTAL];
-static uint8_t s_plain[DISC_BLOCK_DATA];
+static bool load_run(Disc *d, uint64_t first, uint64_t wanted) {
+    if (!d->raw_run) d->raw_run = memalign(0x40, DISC_RUN_CLUSTERS * DISC_BLOCK_TOTAL);
+    if (!d->plain_run) d->plain_run = memalign(0x40, DISC_RUN_CLUSTERS * DISC_BLOCK_DATA);
+    if (!d->raw_run || !d->plain_run) return false;
+
+    uint32_t count = wanted < DISC_RUN_CLUSTERS ? (uint32_t)wanted : DISC_RUN_CLUSTERS;
+    const uint64_t at = d->part_data + first * DISC_BLOCK_TOTAL;
+    const bool sequential = d->run_count && first == d->run_first + d->run_count;
+    d->run_count = 0;
+    if (sequential && read_raw(d, at, d->raw_run, DISC_RUN_CLUSTERS * DISC_BLOCK_TOTAL))
+        count = DISC_RUN_CLUSTERS;
+    else if (!read_raw(d, at, d->raw_run, count * DISC_BLOCK_TOTAL))
+        return false;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *cluster = d->raw_run + i * DISC_BLOCK_TOTAL;
+        aes128_cbc_decrypt(&d->part_key, cluster + 0x3D0, cluster + DISC_BLOCK_HEADER,
+                           d->plain_run + i * DISC_BLOCK_DATA, DISC_BLOCK_DATA);
+    }
+    d->run_first = first;
+    d->run_count = count;
+    return true;
+}
 
 bool disc_read_partition(Disc *d, uint64_t dec_offset, void *buf, uint32_t len) {
     if (!d->part_open) return false;
 
     uint8_t *out = (uint8_t *)buf;
-
     while (len > 0) {
-        uint64_t block = dec_offset / DISC_BLOCK_DATA;
-        uint32_t in_block = (uint32_t)(dec_offset % DISC_BLOCK_DATA);
-        uint64_t disc_off = d->part_data + block * DISC_BLOCK_TOTAL;
+        const uint64_t block = dec_offset / DISC_BLOCK_DATA;
+        const uint32_t in_block = (uint32_t)(dec_offset % DISC_BLOCK_DATA);
+        if ((block < d->run_first || block >= d->run_first + d->run_count) &&
+            !load_run(d, block, ((uint64_t)in_block + len + DISC_BLOCK_DATA - 1u) / DISC_BLOCK_DATA))
+            return false;
 
-        if (!disc_read_raw(d, disc_off, s_cluster, DISC_BLOCK_TOTAL)) return false;
-
-        // The data IV is stored in the cluster's own hash header at 0x3D0.
-        uint8_t iv[16];
-        memcpy(iv, s_cluster + 0x3D0, 16);
-        aes128_cbc_decrypt(&d->part_key, iv, s_cluster + DISC_BLOCK_HEADER, s_plain,
-                           DISC_BLOCK_DATA);
-
-        uint32_t avail = DISC_BLOCK_DATA - in_block;
-        uint32_t copy = len < avail ? len : avail;
-        memcpy(out, s_plain + in_block, copy);
+        const uint32_t at = (uint32_t)(block - d->run_first) * DISC_BLOCK_DATA + in_block;
+        const uint32_t avail = d->run_count * DISC_BLOCK_DATA - at;
+        const uint32_t copy = len < avail ? len : avail;
+        memcpy(out, d->plain_run + at, copy);
 
         out += copy;
         dec_offset += copy;
         len -= copy;
     }
     return true;
+}
+
+bool disc_fst_find(const uint8_t *fst, uint32_t fst_size, const char *name, uint64_t *offset,
+                   uint32_t *size) {
+    if (fst_size < FST_ENTRY) return false;
+    const uint32_t count = be32(fst + 8);
+    if (count == 0 || count > fst_size / FST_ENTRY) return false;
+    const char *names = (const char *)fst + count * FST_ENTRY;
+    const uint32_t names_size = fst_size - count * FST_ENTRY;
+
+    for (uint32_t i = 1; i < count;) {
+        const uint8_t *entry = fst + i * FST_ENTRY;
+        const uint32_t name_at = be32(entry) & 0x00FFFFFFu;
+        if (entry[0]) {
+            const uint32_t next = be32(entry + 8);
+            if (next <= i) return false;
+            i = next;
+            continue;
+        }
+        if (name_at < names_size && memchr(names + name_at, 0, names_size - name_at) &&
+            strcasecmp(names + name_at, name) == 0) {
+            *offset = (uint64_t)be32(entry + 4) << 2;
+            *size = be32(entry + 8);
+            return true;
+        }
+        ++i;
+    }
+    return false;
+}
+
+uint8_t *disc_load_file(Disc *d, const char *name, uint32_t limit, uint32_t *size) {
+    uint8_t where[8];
+    if (!disc_read_partition(d, PART_FST_ADDR, where, sizeof where)) return NULL;
+    const uint32_t fst_size = be32(where + 4) << 2;
+    if (fst_size < FST_ENTRY || fst_size > FST_LIMIT) return NULL;
+    uint8_t *fst = malloc(fst_size), *file = NULL;
+    uint64_t offset;
+    if (fst && disc_read_partition(d, (uint64_t)be32(where) << 2, fst, fst_size) &&
+        disc_fst_find(fst, fst_size, name, &offset, size) && *size && *size <= limit) {
+        file = malloc(*size);
+        if (file && !disc_read_partition(d, offset, file, *size)) {
+            free(file);
+            file = NULL;
+        }
+    }
+    free(fst);
+    return file;
 }
 
 // Self test
