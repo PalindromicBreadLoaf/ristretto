@@ -1,23 +1,13 @@
 // Copyright 2026 PalindromicBreadLoaf (palindromicbreadloaf@tuta.com)
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <proc_ui/procui.h>
 #include <whb/proc.h>
-#include <whb/gfx.h>
 #include <whb/log.h>
-#include <whb/log_udp.h>
 #include <whb/sdcard.h>
 
-#include <gx2/draw.h>
-#include <gx2/context.h>
-#include <gx2/mem.h>
-#include <gx2/registers.h>
-#include <gx2/sampler.h>
-#include <gx2/shaders.h>
-#include <gx2/surface.h>
-#include <gx2/texture.h>
-#include <gx2/utils.h>
-#include <gx2r/buffer.h>
-#include <gx2r/draw.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
 
 #include <malloc.h>
 #include <stdbool.h>
@@ -25,166 +15,55 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "host_log.h"
 #include "boot/boot.h"
+#include "audio/audio_out.h"
+#include "audio/dsp_hle.h"
 #include "audio/wii_audio.h"
 #include "cpu/cpu_exec.h"
+#include "cpu/guest_clock.h"
 #include "cpu/ppc_decode.h"
 #include "cpu/ppc_interp.h"
 #include "cpu/ppc_xlate.h"
 #include "disc/disc.h"
+#include "disc/disc_async.h"
+#include "gpu/gpu_load.h"
 #include "gpu/gx2_bind.h"
 #include "gpu/gx2_shader.h"
 #include "gpu/gx_draw.h"
+#include "gpu/gx_guest_sum.h"
 #include "gpu/gx_fifo.h"
 #include "gpu/gx_state.h"
 #include "gpu/gx_submit.h"
 #include "gpu/gx_tev.h"
 #include "gpu/gx_texture.h"
+#include "gpu/gx_peek.h"
+#include "gpu/gx_thread.h"
+#include "gpu/presenter.h"
+#include "gpu/gx_transform.h"
 #include "gpu/gx_vertex.h"
 #include "gpu/gx_xf.h"
 #include "gpu/r700_emit.h"
 #include "gpu/shader_gen.h"
 #include "gpu/tev_shader_gen.h"
-#include "gpu/tev_modulate_shader.h"
 #include "gpu/xfb_present.h"
+#include "input/gamepad.h"
+#include "input/wiimote.h"
 #include "ios/es_formats.h"
 #include "ios/ios_ipc.h"
+#include "ios/netkd.h"
+#include "mem/wii_dirty.h"
 #include "mem/wii_memory.h"
+#include "mem/wii_cp.h"
 #include "mem/wii_mmio.h"
 #include "mem/wii_pe.h"
+#include "ios/region.h"
+#include "mem/wii_exi.h"
 #include "mem/wii_si.h"
 #include "mem/wii_vi.h"
-
-// PoC for a fixed-function pipeline via GX2.
-
-#define TEX_SIZE 64
-
-static const float sPositions[] = {
-    -0.8f, -0.8f,
-     0.8f, -0.8f,
-    -0.8f,  0.8f,
-     0.8f,  0.8f,
-};
-
-static const float sColours[] = {
-    1.0f, 0.2f, 0.2f, 1.0f,
-    0.2f, 1.0f, 0.2f, 1.0f,
-    0.2f, 0.2f, 1.0f, 1.0f,
-    1.0f, 1.0f, 1.0f, 1.0f,
-};
-
-static const float sTexCoords[] = {
-    0.0f, 1.0f,
-    1.0f, 1.0f,
-    0.0f, 0.0f,
-    1.0f, 0.0f,
-};
-
-static const float sIdentity[16] = {
-    1.0f, 0.0f, 0.0f, 0.0f,
-    0.0f, 1.0f, 0.0f, 0.0f,
-    0.0f, 0.0f, 1.0f, 0.0f,
-    0.0f, 0.0f, 0.0f, 1.0f,
-};
-
-// A screen-filling quad with white vertex colours.
-static const float sFullscreenPos[] = {
-    -1.0f, -1.0f,
-     1.0f, -1.0f,
-    -1.0f,  1.0f,
-     1.0f,  1.0f,
-};
-
-static const float sWhite[] = {
-    1.0f, 1.0f, 1.0f, 1.0f,
-    1.0f, 1.0f, 1.0f, 1.0f,
-    1.0f, 1.0f, 1.0f, 1.0f,
-    1.0f, 1.0f, 1.0f, 1.0f,
-};
-
-static void fillCheckerboard(GX2Texture *texture) {
-    uint8_t *image = (uint8_t *)texture->surface.image;
-    uint32_t pitch = texture->surface.pitch;
-
-    for (uint32_t y = 0; y < TEX_SIZE; ++y) {
-        for (uint32_t x = 0; x < TEX_SIZE; ++x) {
-            uint8_t *px = image + (y * pitch + x) * 4;
-            bool light = ((x >> 3) ^ (y >> 3)) & 1;
-            px[0] = light ? 0xFF : 0x30;                 // R
-            px[1] = light ? 0xFF : 0x30;                 // G
-            px[2] = light ? 0xFF : 0x30;                 // B
-            px[3] = 0xFF;                                // A
-        }
-    }
-
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,
-                  texture->surface.image, texture->surface.imageSize);
-}
-
-static bool createTexture(GX2Texture *texture) {
-    memset(texture, 0, sizeof(*texture));
-    texture->surface.dim       = GX2_SURFACE_DIM_TEXTURE_2D;
-    texture->surface.width     = TEX_SIZE;
-    texture->surface.height    = TEX_SIZE;
-    texture->surface.depth     = 1;
-    texture->surface.mipLevels = 1;
-    texture->surface.format    = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
-    texture->surface.aa        = GX2_AA_MODE1X;
-    texture->surface.use       = GX2_SURFACE_USE_TEXTURE;
-    texture->surface.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
-    texture->surface.swizzle   = 0;
-    texture->viewNumMips       = 1;
-    texture->viewNumSlices     = 1;
-    texture->compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
-
-    GX2CalcSurfaceSizeAndAlignment(&texture->surface);
-    GX2InitTextureRegs(texture);
-
-    texture->surface.image = memalign(texture->surface.alignment, texture->surface.imageSize);
-    if (!texture->surface.image) {
-        return false;
-    }
-
-    fillCheckerboard(texture);
-    return true;
-}
-
-static bool makeAttributeBuffer(GX2RBuffer *buffer, const void *data,
-                                uint32_t elemSize, uint32_t elemCount) {
-    memset(buffer, 0, sizeof(*buffer));
-    buffer->flags = GX2R_RESOURCE_BIND_VERTEX_BUFFER |
-                    GX2R_RESOURCE_USAGE_CPU_READ |
-                    GX2R_RESOURCE_USAGE_CPU_WRITE |
-                    GX2R_RESOURCE_USAGE_GPU_READ;
-    buffer->elemSize  = elemSize;
-    buffer->elemCount = elemCount;
-    if (!GX2RCreateBuffer(buffer)) {
-        return false;
-    }
-
-    void *dst = GX2RLockBufferEx(buffer, 0);
-    memcpy(dst, data, (size_t)elemSize * elemCount);
-    GX2RUnlockBufferEx(buffer, 0);
-    return true;
-}
-
-// Draw the modulate quad with the given shader trio.
-static void drawQuadPass(GX2FetchShader *fs, GX2VertexShader *vs, GX2PixelShader *ps,
-                         uint32_t samplerLoc, GX2Texture *tex, GX2Sampler *sampler,
-                         GX2RBuffer *pos, GX2RBuffer *col, GX2RBuffer *tc,
-                         const TevConfig *tev) {
-    GX2SetFetchShader(fs);
-    GX2SetVertexShader(vs);
-    GX2SetPixelShader(ps);
-    GX2SetVertexUniformReg(0, 16, sIdentity);
-    if (tev) gx2_bind_set_tev_uniforms(tev);
-    GX2SetPixelTexture(tex, samplerLoc);
-    GX2SetPixelSampler(sampler, samplerLoc);
-    GX2RSetAttributeBuffer(pos, 0, pos->elemSize, 0);
-    GX2RSetAttributeBuffer(col, 1, col->elemSize, 0);
-    GX2RSetAttributeBuffer(tc, 2, tc->elemSize, 0);
-    GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, 0, 1);
-}
+#include "ui/banner_archive.h"
+#include "ui/picture.h"
+#include "ui/launcher.h"
 
 // Verify memory setup worked before relying on it.
 static bool selfTestWiiMemory(void) {
@@ -211,6 +90,8 @@ static bool selfTestWiiMemory(void) {
         WHBLogPrint("wii_mem selftest: range crossing MEM1 end was accepted");
         ok = false;
     }
+    if (!wii_mem_strays_fault())
+        ok = false;
 
     wii_write_u32(0x80000200, 0);
     wii_write_u32(0x90001000, 0);
@@ -365,8 +246,6 @@ static uint8_t *g_dol_buf = NULL;
 static long     g_dol_len = 0;
 static Disc g_disc;
 static bool g_disc_mounted;
-static GXSubmitter g_gx_submit;
-static FILE *g_sd_log;
 static bool g_sd_mounted;
 
 static bool ensureSdCardMounted(void) {
@@ -376,36 +255,21 @@ static bool ensureSdCardMounted(void) {
     return true;
 }
 
-static void sdLogHandler(const char *message) {
-    if (!g_sd_log || !message) return;
-    fputs(message, g_sd_log);
-    size_t len = strlen(message);
-    if (len == 0 || message[len - 1] != '\n') fputc('\n', g_sd_log);
-    fflush(g_sd_log);
-}
-
-static bool initSdLog(void) {
-    if (!ensureSdCardMounted()) return false;
+static bool startLog(void) {
+    if (!ensureSdCardMounted()) {
+        host_log_start(NULL);
+        return false;
+    }
     char path[256];
     snprintf(path, sizeof(path), "%s/wiiu/apps/ristretto/ristretto-debug.log",
              WHBGetSdCardMountPath());
-    g_sd_log = fopen(path, "w");
-    if (!g_sd_log) return false;
-    if (!WHBAddLogHandler(sdLogHandler)) {
-        fclose(g_sd_log);
-        g_sd_log = NULL;
-        return false;
-    }
-    WHBLogPrintf("log: writing %s", path);
-    return true;
+    const bool ok = host_log_start(path);
+    if (ok) WHBLogPrintf("log: writing %s", path);
+    return ok;
 }
 
-static void shutdownSdLog(void) {
-    if (g_sd_log) {
-        WHBRemoveLogHandler(sdLogHandler);
-        fclose(g_sd_log);
-        g_sd_log = NULL;
-    }
+static void stopLog(void) {
+    host_log_stop();
     if (g_sd_mounted) {
         WHBUnmountSdCard();
         g_sd_mounted = false;
@@ -417,17 +281,12 @@ static const uint8_t *gxReadGuest(void *user, uint32_t ea, uint32_t len) {
     return wii_mem_range(ea, len);
 }
 
-static void gxWriteGuest(void *user, uint32_t ea, const void *src, uint32_t size) {
-    (void)user;
-    wii_mem_write(ea, src, size);
-}
-
 static void gxNotifyBp(void *user, uint8_t command, uint32_t value) {
     (void)user;
+    gx_peek_notify_bp(command, value);
     wii_pe_notify_bp(command, value);
 }
 
-// Read boot.dol off SD into g_dol_buf.
 static void tryLoadDolFromSd(void) {
     if (!ensureSdCardMounted()) {
         WHBLogPrint("boot: SD mount failed. Skipping DOL boot");
@@ -465,18 +324,15 @@ static void tryLoadDolFromSd(void) {
     fclose(f);
 }
 
-// Guest XFB to present.
 static uint32_t g_guest_xfb = 0;
 
-// Wii NTSC/PAL 640x480 is the common XFB geometry.
-#define XFB_WIDTH  640u
-#define XFB_HEIGHT 480u
-#define GUEST_STARTUP_SLICE_BLOCKS 200000u
-#define GUEST_STARTUP_MAX_SLICES   12u
-#define GUEST_BOOTSTRAP_PROBE_BLOCKS 2048u
-// TODO: throttle back toward one VI field per host frame.
-#define GUEST_FRAME_SLICE_BLOCKS   32768u
-#define GUEST_PROGRESS_LOG_SLICES  60u
+#define GUEST_SLICE_CYCLES         2000000u
+#define GUEST_NO_STOP_PC           1u
+#define GUEST_FRAME_HOST_MS        12u
+#define GUEST_IDLE_WAIT_US         500u
+#define GAMEPAD_POLL_MS            16u
+#define GUEST_FRAME_MAX_CATCHUP    3u
+#define PERFORMANCE_LOG_MS         3000u
 #define WII_BOOT_STACK             0x816FFFF0u
 #define WII_BOOT_MSR               0x00002032u
 #define WII_BOOT_HID0              0x0011C664u
@@ -492,73 +348,31 @@ static uint32_t g_guest_xfb = 0;
 #define APPLOADER_COPY_SIZE_EA     (APPLOADER_REPORT_EA + 8u)
 #define APPLOADER_COPY_OFFSET_EA   (APPLOADER_REPORT_EA + 12u)
 #define APPLOADER_RETURN_EA        0x00000000u
-#define APPLOADER_CALL_BLOCKS      200000u
+#define APPLOADER_CALL_INSTS       2400000u
 #define APPLOADER_MAX_CALLS        64u
 
 typedef struct {
     PpcContext context;
-    uint64_t   blocks_run;
-    uint32_t   slices_run;
+    OSTime     run_ticks;
     bool       active;
     bool       capture_gx;
 } GuestRun;
 
 static GuestRun g_guest_run;
 
-static void logGuestTransfers(const char *label, const PpcXlateSession *session) {
-    for (uint32_t i = 0; i < session->transfer_count; ++i) {
-        const PpcXlateTransfer *transfer = &session->transfers[i];
-        if (label[0]) {
-            WHBLogPrintf("guest: %s transfer[%u] @0x%08X word=0x%08X -> 0x%08X lr=0x%08X sp=0x%08X r3=0x%08X x%u",
-                         label, i, transfer->pc, transfer->word, transfer->target, transfer->lr,
-                         transfer->sp, transfer->r3, transfer->repeats);
-        } else {
-            WHBLogPrintf("guest: transfer[%u] @0x%08X word=0x%08X -> 0x%08X lr=0x%08X sp=0x%08X r3=0x%08X x%u",
-                         i, transfer->pc, transfer->word, transfer->target, transfer->lr,
-                         transfer->sp, transfer->r3, transfer->repeats);
-        }
-    }
-}
-
-static void logGuestCode(uint32_t ea) {
-    WHBLogPrintf("guest: code @0x%08X %08X %08X %08X %08X",
-                 ea, wii_read_u32(ea), wii_read_u32(ea + 4u),
-                 wii_read_u32(ea + 8u), wii_read_u32(ea + 12u));
-}
-
-static void logGuestBlock(uint32_t ea, uint32_t count) {
-    if (count > 32u)
-        count = 32u;
-    for (uint32_t i = 0; i < count; i += 4u) {
-        WHBLogPrintf("guest: block @0x%08X %08X %08X %08X %08X",
-                     ea + i * 4u, wii_read_u32(ea + i * 4u),
-                     wii_read_u32(ea + (i + 1u) * 4u),
-                     wii_read_u32(ea + (i + 2u) * 4u),
-                     wii_read_u32(ea + (i + 3u) * 4u));
-    }
-}
-
 static bool runGuestFunction(PpcContext *context, uint32_t entry, uint32_t *return_value,
                              const char *name) {
     context->pc = entry;
     context->lr = APPLOADER_RETURN_EA;
-    for (uint32_t slice = 0; slice < GUEST_STARTUP_MAX_SLICES; ++slice) {
-        uint32_t executed = 0;
-        PpcInterpResult result = ppc_interp_run(context, APPLOADER_RETURN_EA,
-                                                 APPLOADER_CALL_BLOCKS, &executed);
-        if (result == PPC_INTERP_STOP) {
-            *return_value = context->gpr[3];
-            return true;
-        }
-        if (result != PPC_INTERP_LIMIT) {
-            WHBLogPrintf("boot: apploader %s stopped result=%d pc=0x%08X",
-                         name, result, context->pc);
-            return false;
-        }
+    uint32_t executed = 0;
+    const PpcInterpResult result = ppc_interp_run(context, APPLOADER_RETURN_EA,
+                                                  APPLOADER_CALL_INSTS, &executed);
+    if (result != PPC_INTERP_STOP) {
+        WHBLogPrintf("boot: apploader %s stopped result=%d pc=0x%08X", name, result, context->pc);
+        return false;
     }
-    WHBLogPrintf("boot: apploader %s exceeded %u blocks", name,
-                 GUEST_STARTUP_MAX_SLICES * APPLOADER_CALL_BLOCKS);
-    return false;
+    *return_value = context->gpr[3];
+    return true;
 }
 
 static bool runGuestCall(PpcContext *context, uint32_t entry, uint32_t r3,
@@ -618,9 +432,6 @@ static bool runDiscApploader(Disc *disc, PpcContext *context, uint32_t *launch_e
             return false;
         }
         if (size != 0) {
-            if (size >= sizeof(uint32_t))
-                WHBLogPrintf("boot: apploader copy %u data=0x%08X", i,
-                             wii_read_u32(destination));
             ppc_xlate_invalidate_cache();
         }
     }
@@ -639,69 +450,80 @@ static bool runDiscApploader(Disc *disc, PpcContext *context, uint32_t *launch_e
     return true;
 }
 
-static void runGuestSlice(uint32_t block_budget, bool bootstrap_probe) {
+// Let guest time advance by the host time since the prior call.
+static OSTime raiseGuestTimeLimit(void) {
+    static OSTime last;
+    static uint64_t limit;
+    const OSTime now = OSGetTime();
+    const uint64_t host_elapsed = last ? (uint64_t)(now - last) : (uint64_t)OSMillisecondsToTicks(17u);
+    const uint64_t host_khz = (uint64_t)OSSecondsToTicks(1) / 1000u;
+    last = now;
+    const uint64_t cycles = guest_clock_cycles();
+    const uint64_t cap = cycles + 17u * GUEST_FRAME_MAX_CATCHUP * (GUEST_CLOCK_CPU_HZ / 1000u);
+    limit = (limit ? limit : cycles) + host_elapsed * (GUEST_CLOCK_CPU_HZ / 1000u) / host_khz;
+    if (limit > cap)
+        limit = cap;
+    guest_clock_set_limit(limit);
+    return now;
+}
+
+static void logPerformance(void) {
+    static uint64_t last_cycles;
+    static OSTime last_time;
+    static uint32_t last_frame;
+    const OSTime now = OSGetTime();
+    const uint64_t cycles = guest_clock_cycles();
+    const uint32_t frame = gx_thread_submitter()->draw.frame;
+    const uint32_t host_ms = last_time ? (uint32_t)OSTicksToMilliseconds(now - last_time) : 0;
+    const uint32_t shown = presenter_take_count(), gpu = gpu_load_take();
+    if (host_ms) {
+        const uint32_t guest_ms = (uint32_t)((cycles - last_cycles) / (GUEST_CLOCK_CPU_HZ / 1000u));
+        WHBLogPrintf("speed: %u%% cpu=%u%% gpu=%u%% frames=%u shown=%u in %u ms. audio restarts=%u",
+                     guest_ms * 100u / host_ms,
+                     (uint32_t)OSTicksToMilliseconds(g_guest_run.run_ticks) * 100u / host_ms, gpu,
+                     frame - last_frame, shown, host_ms, audio_out_stats().restarts);
+    }
+    last_time = now;
+    last_cycles = cycles;
+    last_frame = frame;
+    g_guest_run.run_ticks = 0;
+}
+
+static bool runGuestSlice(uint64_t max_cycles) {
     if (!g_guest_run.active)
-        return;
+        return false;
 
     PpcXlateSession session;
-    PpcXlateResult result = ppc_xlate_run(&g_guest_run.context,
-                                          g_guest_run.context.pc, 1u,
-                                          block_budget, &session);
-    g_guest_run.blocks_run += session.blocks_run;
-    ++g_guest_run.slices_run;
-    if (bootstrap_probe) {
-        WHBLogPrintf("guest: bootstrap probe blocks=%u stop=%d pc=0x%08X",
-                     session.blocks_run, session.stop, g_guest_run.context.pc);
-        logGuestTransfers("bootstrap", &session);
-    }
-    if (!bootstrap_probe && g_guest_run.slices_run % GUEST_PROGRESS_LOG_SLICES == 0) {
-        const uint32_t r31 = g_guest_run.context.gpr[31];
-        const uint32_t r31_status_ea = r31 + 0x6C08u;
-        WHBLogPrintf("guest: progress slices=%u blocks=%llu pc=0x%08X r3=0x%08X r4=0x%08X r1=0x%08X r31=0x%08X r31+6C08[0x%08X]=0x%08X cr=0x%08X",
-                     g_guest_run.slices_run, (unsigned long long)g_guest_run.blocks_run,
-                     g_guest_run.context.pc, g_guest_run.context.gpr[3],
-                     g_guest_run.context.gpr[4], g_guest_run.context.gpr[1], r31,
-                     r31_status_ea, wii_read_u32(r31_status_ea),
-                     g_guest_run.context.cr);
-        const uint32_t pc = g_guest_run.context.pc;
-        WHBLogPrintf("guest: progress code @0x%08X %08X %08X %08X %08X %08X",
-                     pc - 8u, wii_read_u32(pc - 8u), wii_read_u32(pc - 4u),
-                     wii_read_u32(pc), wii_read_u32(pc + 4u), wii_read_u32(pc + 8u));
-        const uint32_t hot = session.hot_block_pc;
-        WHBLogPrintf("guest: progress hot @0x%08X ran=%u code %08X %08X %08X %08X %08X",
-                     hot, session.hot_block_count, wii_read_u32(hot),
-                     wii_read_u32(hot + 4u), wii_read_u32(hot + 8u),
-                     wii_read_u32(hot + 12u), wii_read_u32(hot + 16u));
-        logGuestTransfers("progress", &session);
-    }
+    const OSTime start = OSGetTime();
+    const PpcXlateResult result = ppc_xlate_run(&g_guest_run.context, GUEST_NO_STOP_PC,
+                                                max_cycles, &session);
+    g_guest_run.run_ticks += OSGetTime() - start;
+
+    const PpcContext *c = &g_guest_run.context;
     if (result != PPC_XLATE_OK) {
-        WHBLogPrintf("guest: translator stopped with status %d", result);
+        WHBLogPrintf("guest: translator stopped with status %d pc=0x%08X", result, c->pc);
         g_guest_run.active = false;
     } else if (session.stop == PPC_XSTOP_FAULT) {
-        WHBLogPrintf("guest: faulted @0x%08X word=0x%08X class=%u",
-                     session.last_pc, session.last_word, session.last_class);
-        if (session.last_transfer_pc)
-            WHBLogPrintf("guest: last transfer @0x%08X word=0x%08X -> 0x%08X lr=0x%08X ctr=0x%08X",
-                         session.last_transfer_pc, session.last_transfer_word,
-                         session.last_transfer_target, g_guest_run.context.lr,
-                         g_guest_run.context.ctr);
-        if (session.last_transfer_count)
-            logGuestBlock(session.last_transfer_start, session.last_transfer_count + 1u);
-        logGuestTransfers("", &session);
-        WHBLogPrintf("guest: fault state r3=0x%08X r4=0x%08X r1=0x%08X cr=0x%08X msr=0x%08X",
-                     g_guest_run.context.gpr[3], g_guest_run.context.gpr[4],
-                     g_guest_run.context.gpr[1], g_guest_run.context.cr,
-                     g_guest_run.context.msr);
-        g_guest_run.active = false;
-    } else if (session.stop != PPC_XSTOP_BUDGET) {
-        WHBLogPrintf("guest: translator stopped at 0x%08X (stop=%d)",
-                     g_guest_run.context.pc, session.stop);
+        WHBLogPrintf("guest: faulted @0x%08X word=0x%08X lr=0x%08X ctr=0x%08X msr=0x%08X srr0=0x%08X",
+                     session.last_pc, session.last_word, c->lr, c->ctr, c->msr, c->srr0);
+        for (uint32_t r = 0; r < 32u; r += 8u)
+            WHBLogPrintf("guest: r%-2u %08X %08X %08X %08X %08X %08X %08X %08X", r, c->gpr[r],
+                         c->gpr[r + 1u], c->gpr[r + 2u], c->gpr[r + 3u], c->gpr[r + 4u],
+                         c->gpr[r + 5u], c->gpr[r + 6u], c->gpr[r + 7u]);
+        for (uint32_t sp = c->gpr[1], i = 0; i < 12u && wii_mem_range(sp, 8u); ++i) {
+            const uint32_t up = wii_read_u32(sp);
+            if (up <= sp)
+                break;
+            WHBLogPrintf("guest: frame sp=0x%08X lr=0x%08X", up, wii_read_u32(up + 4u));
+            sp = up;
+        }
         g_guest_run.active = false;
     }
 
-    uint32_t xfb = wii_vi_current_xfb();
+    uint32_t xfb = wii_vi_xfb_top();
     if (xfb)
         g_guest_xfb = xfb;
+    return session.stop == PPC_XSTOP_TIME_LIMIT;
 }
 
 static void loadAndRunGuestDol(void) {
@@ -721,35 +543,29 @@ static void loadAndRunGuestDol(void) {
         }
     }
     if (!disc_boot) {
-        WHBLogPrintf("boot: SD DOL loaded OK entry=0x%08X image=0x%08X..0x%08X (%s)",
+        WHBLogPrintf("boot: SD DOL loaded OK entry=0x%08X image=0x%08X...0x%08X (%s)",
                      r.entry_point, r.image_lo, r.image_hi, r.is_wii ? "Wii" : "GC");
     }
 
-    if (!wii_mem_fastmem_window()) {
-        WHBLogPrint("guest: fastmem window unavailable, cannot run DOL");
+    if (!wii_mem_mapped()) {
+        WHBLogPrint("guest: memory mapping unavailable");
         return;
     }
 
-    // Fresh VI / IPC / write-gather state for the guest run.
     wii_mmio_reset();
     ios_ipc_init();
+    guest_clock_set_seconds(OSTicksToSeconds(OSGetTime()));
 
-    gx_submit_shutdown(&g_gx_submit);
-    GXDrawCallbacks gx_callbacks = {
+    static const GXDrawCallbacks gx_callbacks = {
         .read_guest = gxReadGuest,
-        .write_guest = gxWriteGuest,
         .notify_bp = gxNotifyBp,
     };
-    bool capture_gx = gx_submit_init(&g_gx_submit, &gx_callbacks);
+    const bool capture_gx = gx_thread_begin_guest(&gx_callbacks);
+    wii_pe_set_efb_peek(gx_peek_read);
     if (capture_gx) {
-        if (gx_draw_enable_live_replay(&g_gx_submit.draw))
-            WHBLogPrint("gx: live EFB replay enabled");
-        else
-            WHBLogPrint("gx: live EFB allocation failed");
-        gx_submit_begin_frame(&g_gx_submit);
-        wii_mmio_set_wgp_sink(gx_submit_wgp_sink, &g_gx_submit);
-    } else {
-        WHBLogPrint("gx: failed to initialise write-gather submission");
+        wii_cp_set_sink(gx_thread_push, NULL);
+        wii_cp_set_busy(gx_thread_busy);
+        guest_clock_set_graphics_busy(gx_thread_busy);
     }
 
     memset(&g_guest_run, 0, sizeof g_guest_run);
@@ -769,89 +585,26 @@ static void loadAndRunGuestDol(void) {
         WHBLogPrint("boot: apploader failed");
         return;
     }
+    if (disc_boot && !disc_async_start(&g_disc))
+        WHBLogPrint("boot: disc worker unavailable");
     g_guest_run.context.pc     = launch_entry;
     g_guest_run.active         = true;
     g_guest_run.capture_gx     = capture_gx;
     WHBLogPrintf("guest: boot stack=0x%08X msr=0x%08X hid4=0x%08X",
                  g_guest_run.context.gpr[1], g_guest_run.context.msr,
                  g_guest_run.context.hid4);
-    if (disc_boot) {
-        logGuestCode(launch_entry);
-        logGuestCode(0x80004270u);
-        logGuestCode(0x80004600u);
-        logGuestCode(0x800046B0u);
-        logGuestCode(0x801AA180u);
-        logGuestCode(0x801AA300u);
-    }
-
-    runGuestSlice(GUEST_BOOTSTRAP_PROBE_BLOCKS, true);
-    for (uint32_t slice = 0; slice < GUEST_STARTUP_MAX_SLICES && g_guest_run.active; ++slice)
-        runGuestSlice(GUEST_STARTUP_SLICE_BLOCKS, false);
-
     if (!g_guest_xfb)
         WHBLogPrint("guest: awaiting VI XFB configuration");
     else if (g_guest_run.active)
         WHBLogPrint("guest: frame scheduler armed");
 }
 
-// A linear RGBA8 texture to receive the converted XFB.
-static bool createXfbTexture(GX2Texture *texture) {
-    memset(texture, 0, sizeof(*texture));
-    texture->surface.dim       = GX2_SURFACE_DIM_TEXTURE_2D;
-    texture->surface.width     = XFB_WIDTH;
-    texture->surface.height    = XFB_HEIGHT;
-    texture->surface.depth     = 1;
-    texture->surface.mipLevels = 1;
-    texture->surface.format    = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
-    texture->surface.aa        = GX2_AA_MODE1X;
-    texture->surface.use       = GX2_SURFACE_USE_TEXTURE;
-    texture->surface.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
-    texture->surface.swizzle   = 0;
-    texture->viewNumMips       = 1;
-    texture->viewNumSlices     = 1;
-    texture->compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
+static char g_disc_path[256];
 
-    GX2CalcSurfaceSizeAndAlignment(&texture->surface);
-    GX2InitTextureRegs(texture);
-
-    texture->surface.image = memalign(texture->surface.alignment, texture->surface.imageSize);
-    return texture->surface.image != NULL;
-}
-
-// Expand the guest XFB into the texture.
-static bool updateXfbTexture(GX2Texture *texture, uint32_t xfb_ea) {
-    const uint8_t *src = wii_mem_range(xfb_ea, XFB_WIDTH * XFB_HEIGHT * 2u);
-    if (!src) {
-        WHBLogPrintf("guest: XFB @0x%08X outside guest memory", xfb_ea);
-        return false;
-    }
-    xfb_yuv422_to_rgba(src, XFB_WIDTH, XFB_HEIGHT, XFB_WIDTH * 2u,
-                       (uint8_t *)texture->surface.image, texture->surface.pitch * 4u);
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,
-                  texture->surface.image, texture->surface.imageSize);
-    return true;
-}
-
-static void tryMountDiscFromSd(void) {
-    if (!ensureSdCardMounted()) {
-        WHBLogPrint("disc: SD mount failed.");
-        return;
-    }
-
-    const char *names[] = {"game.wbfs", "game.iso"};
-    char path[256] = {0};
-    bool opened = false;
-    for (uint32_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        snprintf(path, sizeof(path), "%s/wiiu/apps/ristretto/%s",
-                 WHBGetSdCardMountPath(), names[i]);
-        if (disc_open_file(&g_disc, path)) {
-            opened = true;
-            break;
-        }
-    }
-    if (!opened) {
-        WHBLogPrintf("disc: no game.wbfs or game.iso under %s/wiiu/apps/ristretto",
-                     WHBGetSdCardMountPath());
+static void mountDisc(void) {
+    if (!g_disc_path[0]) return;
+    if (!disc_open_file(&g_disc, g_disc_path)) {
+        WHBLogPrintf("disc: cannot open %s", g_disc_path);
         return;
     }
 
@@ -878,6 +631,8 @@ static void tryMountDiscFromSd(void) {
         return;
     }
 
+    ios_ipc_prepare_title_data();
+
     uint8_t boot[0x20];
     if (!disc_read_partition(&g_disc, 0, boot, sizeof(boot))) {
         WHBLogPrint("disc: decrypted partition read failed");
@@ -891,25 +646,48 @@ static void tryMountDiscFromSd(void) {
     WHBLogPrint("boot: mounted disc apploader will load the title before guest execution");
 }
 
-int main(int argc, char **argv) {
-    WHBProcInit();
-    WHBLogUdpInit();
-    if (!initSdLog()) WHBLogPrint("log: SD capture unavailable");
-    WHBGfxInit();
+static void selfTestGraphics(void *user) {
+    (void)user;
+    WHBLogPrintf("gx_fifo selftest: %s", gx_fifo_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_state selftest: %s", gx_state_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_tev selftest: %s", gx_tev_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_texture selftest: %s", gx_texture_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_xf selftest: %s", gx_xf_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_transform selftest: %s", gx_transform_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_vertex selftest: %s", gx_vertex_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_draw selftest: %s", gx_draw_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_submit selftest: %s", gx_submit_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("r700_emit selftest: %s", r700_emit_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx2_shader selftest: %s", gx2_shader_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gx_guest_sum selftest: %s", gx_guest_sum_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("shader_gen selftest: %s", shader_gen_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("tev_shader_gen selftest: %s", tev_shader_gen_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("xfb_present selftest: %s", xfb_present_selftest() ? "PASS" : "FAIL");
+}
 
-    if (!wii_mem_init()) {
-        WHBLogPrint("Failed to allocate guest memory map");
-        WHBGfxShutdown();
-        shutdownSdLog();
-        WHBLogUdpDeinit();
-        WHBProcShutdown();
-        return -1;
+static bool processRunning(void) {
+    switch (ProcUIProcessMessages(TRUE)) {
+    case PROCUI_STATUS_IN_FOREGROUND:
+        gx_thread_hold(false);
+        return true;
+    case PROCUI_STATUS_RELEASE_FOREGROUND:
+        if (!gx_thread_hold(true)) WHBLogPrint("gx_thread: still busy as the foreground goes");
+        audio_out_silence();
+        ProcUIDrawDoneRelease();
+        return true;
+    case PROCUI_STATUS_EXITING:
+        if (!gx_thread_hold(true)) WHBLogPrint("gx_thread: still busy at exit");
+        WHBProcStopRunning();
+        ProcUIShutdown();
+        return false;
+    default:
+        return true;
     }
+}
 
-    wii_mem_setup_lowmem();
-    wii_mem_log_layout();
-    wii_audio_reset();
+static void startGuest(void) {
     WHBLogPrintf("wii_mem selftest: %s", selfTestWiiMemory() ? "PASS" : "FAIL");
+    WHBLogPrintf("wii_dirty selftest: %s", wii_dirty_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("boot selftest: %s", selfTestBoot() ? "PASS" : "FAIL");
     WHBLogPrintf("boot disc selftest: %s", selfTestDiscBoot() ? "PASS" : "FAIL");
     tryLoadDolFromSd();
@@ -920,265 +698,108 @@ int main(int argc, char **argv) {
     }
     cpu_ps_probe_all();
     cpu_privilege_probe_all();
+    WHBLogPrintf("guest_clock selftest: %s", guest_clock_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("cpu_xlate selftest: decoder %s", ppc_decode_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("cpu_xlate selftest: interp/conditional-branches %s",
                  ppc_interp_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("cpu_xlate selftest: identity-block %s", ppc_xlate_identity_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("cpu_xlate selftest: memblock %s", ppc_xlate_memblock_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("cpu_xlate selftest: branches %s", ppc_xlate_branch_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("cpu_xlate selftest: interrupts %s", ppc_xlate_interrupt_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("cpu_xlate selftest: mmio %s", ppc_xlate_mmio_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("cpu_xlate selftest: entry %s", ppc_xlate_entry_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("cpu_xlate selftest: %s", ppc_xlate_selftest() ? "PASS" : "FAIL");
     switch (ios_ipc_selftest()) {
         case IOS_IPC_SELFTEST_PASS: WHBLogPrint("ios_ipc selftest: PASS"); break;
         case IOS_IPC_SELFTEST_FAIL: WHBLogPrint("ios_ipc selftest: FAIL"); break;
     }
+    WHBLogPrintf("netkd selftest: %s", netkd_selftest() ? "PASS" : "FAIL");
     ios_ipc_vwii_nand_spike();
     if (ios_ipc_vwii_nand_available())
         WHBLogPrintf("vwii nand backing selftest: %s",
                      ios_ipc_vwii_nand_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("wiimote selftest: %s", wiimote_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("gamepad selftest: %s", gamepad_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("es_formats selftest: %s", es_formats_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("disc selftest: %s", disc_selftest() ? "PASS" : "FAIL");
-    tryMountDiscFromSd();
+    WHBLogPrintf("picture selftest: %s", picture_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("banner_archive selftest: %s", banner_archive_selftest() ? "PASS" : "FAIL");
+    mountDisc();
+    WHBLogPrintf("dsp_hle selftest: %s", dsp_hle_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("wii_audio selftest: %s", wii_audio_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("audio: Cafe AX output %s", wii_audio_init() ? "enabled" : "unavailable");
+    WHBLogPrintf("wii_cp selftest: %s", wii_cp_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("wii_mmio selftest: %s", wii_mmio_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("region selftest: %s", region_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("wii_exi selftest: %s", wii_exi_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("wii_si selftest: %s", wii_si_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("wii_vi selftest: %s", wii_vi_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx_fifo selftest: %s", gx_fifo_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx_state selftest: %s", gx_state_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx_tev selftest: %s", gx_tev_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx_texture selftest: %s", gx_texture_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx_xf selftest: %s", gx_xf_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx_vertex selftest: %s", gx_vertex_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx_draw selftest: %s", gx_draw_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx_submit selftest: %s", gx_submit_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("r700_emit selftest: %s", r700_emit_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("gx2_shader selftest: %s", gx2_shader_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("shader_gen selftest: %s", shader_gen_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("tev_shader_gen selftest: %s", tev_shader_gen_selftest() ? "PASS" : "FAIL");
-    WHBLogPrintf("xfb_present selftest: %s", xfb_present_selftest() ? "PASS" : "FAIL");
+    gx_thread_call(selfTestGraphics, NULL);
     loadAndRunGuestDol();
+}
 
-    int result = 0;
-    bool procui_shutdown = false;
-    WHBGfxShaderGroup group = {0};
-    GX2RBuffer positionBuffer = {0};
-    GX2RBuffer colourBuffer   = {0};
-    GX2RBuffer texCoordBuffer = {0};
-    GX2RBuffer fsPosBuffer    = {0};
-    GX2RBuffer whiteBuffer    = {0};
-    GX2Texture texture = {0};
-    GX2Texture xfbTexture = {0};
-    GX2Sampler sampler;
-    GX2Sampler linearSampler;
-
-    if (!WHBGfxLoadGFDShaderGroup(&group, 0, g_tevModulateShaderGsh)) {
-        WHBLogPrint("Failed to load TEV shader group");
-        result = -1;
-        goto exit;
+int main(int argc, char **argv) {
+    WHBProcInit();
+    if (!startLog()) WHBLogPrint("log: SD capture unavailable");
+    if (!gx_thread_start()) {
+        WHBLogPrint("Failed to start the graphics thread");
+        stopLog();
+        WHBProcShutdown();
+        return -1;
     }
 
-    WHBGfxInitShaderAttribute(&group, "a_position", 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32);
-    WHBGfxInitShaderAttribute(&group, "a_color",    1, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32);
-    WHBGfxInitShaderAttribute(&group, "a_texcoord", 2, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32);
-    WHBGfxInitFetchShader(&group);
-
-    if (!createTexture(&texture)) {
-        WHBLogPrint("Failed to allocate texture");
-        result = -1;
-        goto exit;
-    }
-    GX2InitSampler(&sampler, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_POINT);
-
-    if (!makeAttributeBuffer(&positionBuffer, sPositions, 2 * sizeof(float), 4) ||
-        !makeAttributeBuffer(&colourBuffer,   sColours,   4 * sizeof(float), 4) ||
-        !makeAttributeBuffer(&texCoordBuffer, sTexCoords, 2 * sizeof(float), 4)) {
-        WHBLogPrint("Failed to allocate vertex buffers");
-        result = -1;
-        goto exit;
+    if (!wii_mem_init()) {
+        WHBLogPrint("Failed to allocate guest memory map");
+        gx_thread_stop(true);
+        stopLog();
+        WHBProcShutdown();
+        return -1;
     }
 
-    // Bind the runtime-generated modulate shaders into live GX2 objects.
-    const GX2AttribStream attribs[3] = {
-        {.location = 0, .buffer = 0, .offset = 0,
-         .format = GX2_ATTRIB_FORMAT_FLOAT_32_32,
-         .type = GX2_ATTRIB_INDEX_PER_VERTEX, .aluDivisor = 0,
-         .mask = GX2_SEL_MASK(GX2_SQ_SEL_X, GX2_SQ_SEL_Y, GX2_SQ_SEL_0, GX2_SQ_SEL_1),
-         .endianSwap = GX2_ENDIAN_SWAP_DEFAULT},
-        {.location = 1, .buffer = 1, .offset = 0,
-         .format = GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32,
-         .type = GX2_ATTRIB_INDEX_PER_VERTEX, .aluDivisor = 0,
-         .mask = GX2_SEL_MASK(GX2_SQ_SEL_X, GX2_SQ_SEL_Y, GX2_SQ_SEL_Z, GX2_SQ_SEL_W),
-         .endianSwap = GX2_ENDIAN_SWAP_DEFAULT},
-        {.location = 2, .buffer = 2, .offset = 0,
-         .format = GX2_ATTRIB_FORMAT_FLOAT_32_32,
-         .type = GX2_ATTRIB_INDEX_PER_VERTEX, .aluDivisor = 0,
-         .mask = GX2_SEL_MASK(GX2_SQ_SEL_X, GX2_SQ_SEL_Y, GX2_SQ_SEL_0, GX2_SQ_SEL_1),
-         .endianSwap = GX2_ENDIAN_SWAP_DEFAULT},
-    };
-
-    // Prefer the multi-stage TEV generator, then the direct modulate generator.
-    TevConfig modulateTev;
-    gx_tev_reset(&modulateTev);
-    modulateTev.num_stages = 1;
-    modulateTev.stage[0].color = (TevCombiner){
-        .a = GX_CC_ZERO, .b = GX_CC_RASC, .c = GX_CC_TEXC, .d = GX_CC_ZERO,
-        .bias = GX_TB_ZERO, .op = GX_TEV_ADD, .clamp = true, .scale = GX_TS_1,
-        .dest = GX_TEVOUT_PREV};
-    modulateTev.stage[0].alpha = (TevCombiner){
-        .a = GX_CA_ZERO, .b = GX_CA_RASA, .c = GX_CA_TEXA, .d = GX_CA_ZERO,
-        .bias = GX_TB_ZERO, .op = GX_TEV_ADD, .clamp = true, .scale = GX_TS_1,
-        .dest = GX_TEVOUT_PREV};
-    modulateTev.stage[0].tex_enable = true;
-    modulateTev.stage[0].colorchan  = GX_RAS_COLOR0;
-
-    Gx2BoundShader bound = {0};
-    bool useTev = gx2_bind_build_tev(&bound, &modulateTev, attribs, 3);
-    bool useGenerated = useTev || gx2_bind_build_modulate(&bound, attribs, 3);
-    WHBLogPrintf("gx2_bind: modulate shader %s",
-                 useTev ? "GENERATED (multi-stage TEV)"
-                        : useGenerated ? "GENERATED (direct modulate)"
-                                       : "FAILED, using built-in .gsh");
-
-    const TevConfig *tevUniforms = useTev ? &modulateTev : NULL;
-    GX2FetchShader  *fs = useGenerated ? &bound.fs : &group.fetchShader;
-    GX2VertexShader *vs = useGenerated ? &bound.vs : group.vertexShader;
-    GX2PixelShader  *ps = useGenerated ? &bound.ps : group.pixelShader;
-    uint32_t samplerLoc = ps->samplerVars[0].location;
-
-    bool guest_frame_started = false;
-    bool guest_replay_submitted = false;
-    bool guest_replay_failed = false;
-
-    bool presentGuest = false;
-    bool xfb_setup_attempted = false;
-
-    while (WHBProcIsRunning()) {
-        wii_audio_tick();
-
-        if (g_guest_run.active) {
-            wii_vi_update();
-            if (guest_frame_started)
-                gx_submit_begin_frame(&g_gx_submit);
-            guest_frame_started = true;
-            runGuestSlice(GUEST_FRAME_SLICE_BLOCKS, false);
+    wii_mem_setup_lowmem();
+    wii_mem_log_layout();
+    wii_audio_reset();
+    gx_thread_follow_procui();
+    const LauncherResult choice = launcher_run(WHBGetSdCardMountPath(), processRunning, g_disc_path,
+                                               sizeof(g_disc_path));
+    if (choice != LAUNCHER_CLOSED) {
+        g_guest_xfb = LAUNCHER_XFB_EA;
+        startGuest();
+        if (!g_guest_run.active)
+            launcher_message(choice == LAUNCHER_PICKED ? "This game could not be started" : "No games found",
+                             choice == LAUNCHER_PICKED ? "See ristretto-debug.log on the SD card."
+                                                       : "Put .wbfs files in wiiu/apps/ristretto/wbfs.");
+    }
+    while (choice != LAUNCHER_CLOSED && processRunning()) {
+        gx_thread_set_display(g_guest_xfb, wii_vi_active_lines(), !g_guest_run.active);
+        if (!g_guest_run.active) {
+            OSSleepTicks(OSMillisecondsToTicks(GAMEPAD_POLL_MS));
+            continue;
         }
 
-        if (g_guest_xfb && !xfb_setup_attempted) {
-            xfb_setup_attempted = true;
-            if (makeAttributeBuffer(&fsPosBuffer, sFullscreenPos, 2 * sizeof(float), 4) &&
-                makeAttributeBuffer(&whiteBuffer, sWhite,         4 * sizeof(float), 4) &&
-                createXfbTexture(&xfbTexture)) {
-                GX2InitSampler(&linearSampler, GX2_TEX_CLAMP_MODE_CLAMP,
-                               GX2_TEX_XY_FILTER_MODE_LINEAR);
-                presentGuest = updateXfbTexture(&xfbTexture, g_guest_xfb);
-            }
-            WHBLogPrintf("present: %s", presentGuest ? "showing guest XFB"
-                                                     : "XFB unavailable");
+        const OSTime now = raiseGuestTimeLimit();
+        static OSTime next_poll;
+        if (now >= next_poll) {
+            next_poll = now + (OSTime)OSMillisecondsToTicks(GAMEPAD_POLL_MS);
+            gamepad_poll();
+            gamepad_set_rumble(wiimote_rumble());
         }
-        if (presentGuest && g_guest_xfb)
-            presentGuest = updateXfbTexture(&xfbTexture, g_guest_xfb);
-
-        const bool liveReplayPending = g_guest_run.capture_gx &&
-                                       g_gx_submit.draw.live_replay &&
-                                       g_gx_submit.draw.nrecords != 0;
-
-        if (liveReplayPending) {
-            const bool replayed = gx_draw_replay(&g_gx_submit.draw);
-            const bool completed = gx_draw_complete_frame(&g_gx_submit.draw);
-            if (replayed && completed && !guest_replay_submitted) {
-                WHBLogPrint("gx: live EFB replay submitted");
-                guest_replay_submitted = true;
-            } else if ((!replayed || !completed) && !guest_replay_failed) {
-                WHBLogPrint("gx: live EFB replay failed");
-                guest_replay_failed = true;
-            }
+        const OSTime slice_deadline = now + (OSTime)OSMillisecondsToTicks(GUEST_FRAME_HOST_MS);
+        bool caught_up = false;
+        while (g_guest_run.active && !caught_up && OSGetTime() < slice_deadline) {
+            caught_up = runGuestSlice(GUEST_SLICE_CYCLES);
+            gx_thread_set_display(g_guest_xfb, wii_vi_active_lines(), false);
         }
 
-        WHBGfxBeginRender();
-
-        const bool showFallback = !presentGuest && !g_guest_run.active;
-
-        WHBGfxBeginRenderTV();
-        WHBGfxClearColor(0.1f, 0.1f, 0.12f, 1.0f);
-        if (presentGuest)
-            drawQuadPass(fs, vs, ps, samplerLoc, &xfbTexture, &linearSampler,
-                         &fsPosBuffer, &whiteBuffer, &texCoordBuffer, tevUniforms);
-        else if (showFallback)
-            drawQuadPass(fs, vs, ps, samplerLoc, &texture, &sampler,
-                         &positionBuffer, &colourBuffer, &texCoordBuffer, tevUniforms);
-        WHBGfxFinishRenderTV();
-
-        WHBGfxBeginRenderDRC();
-        WHBGfxClearColor(0.1f, 0.1f, 0.12f, 1.0f);
-        if (presentGuest)
-            drawQuadPass(fs, vs, ps, samplerLoc, &xfbTexture, &linearSampler,
-                         &fsPosBuffer, &whiteBuffer, &texCoordBuffer, tevUniforms);
-        else if (showFallback)
-            drawQuadPass(fs, vs, ps, samplerLoc, &texture, &sampler,
-                         &positionBuffer, &colourBuffer, &texCoordBuffer, tevUniforms);
-        WHBGfxFinishRenderDRC();
-
-        WHBGfxFinishRender();
+        static OSTime next_progress;
+        if (now >= next_progress) {
+            next_progress = now + (OSTime)OSMillisecondsToTicks(PERFORMANCE_LOG_MS);
+            logPerformance();
+        }
+        if (caught_up) OSSleepTicks(OSMicrosecondsToTicks(GUEST_IDLE_WAIT_US));
     }
 
-    procui_shutdown = true;
-    gx2_bind_free(&bound);
-
-exit:
     WHBLogPrint("Exiting...");
-    if (g_guest_run.slices_run) {
-        WHBLogPrintf("guest: scheduler slices=%u blocks=%llu active=%u xfb=%08X",
-                     g_guest_run.slices_run,
-                     (unsigned long long)g_guest_run.blocks_run,
-                     g_guest_run.active, g_guest_xfb);
-        const uint32_t r31 = g_guest_run.context.gpr[31];
-        const uint32_t r31_status_ea = r31 + 0x6C08u;
-        WHBLogPrintf("guest: final pc=0x%08X r3=0x%08X r4=0x%08X r1=0x%08X r31=0x%08X r31+6C08[0x%08X]=0x%08X cr=0x%08X",
-                     g_guest_run.context.pc, g_guest_run.context.gpr[3],
-                     g_guest_run.context.gpr[4], g_guest_run.context.gpr[1],
-                     r31, r31_status_ea, wii_read_u32(r31_status_ea),
-                     g_guest_run.context.cr);
-        logGuestCode(g_guest_run.context.pc);
-    }
     if (g_guest_run.capture_gx) {
-        GXSubmitStats gx_stats = gx_submit_stats(&g_gx_submit);
-        WHBLogPrintf("gx: WGP=%llu decoded=%llu pending=%u prims=%u verts=%u",
-                     (unsigned long long)gx_stats.bytes_received,
-                     (unsigned long long)gx_stats.bytes_decoded,
-                     gx_stats.pending_bytes, gx_stats.primitives, gx_stats.vertices);
-        GXSubmitPendingInfo gx_pending = gx_submit_pending_info(&g_gx_submit);
-        if (gx_pending.pending_bytes) {
-            WHBLogPrintf("gx: pending op=%02X need=%u have=%u vat=%u nverts=%u vsize=%u",
-                         gx_pending.opcode, gx_pending.command_bytes,
-                         gx_pending.pending_bytes, gx_pending.vat,
-                         gx_pending.vertex_count, gx_pending.vertex_size);
-        }
-        if (gx_stats.failed)
-            WHBLogPrintf("gx: submission stopped after %u rejected WGP bytes",
-                         gx_stats.rejected_bytes);
-        WiiPeStats pe_stats = wii_pe_stats();
-        WHBLogPrintf("pe: tokens=%u token-irq=%u finish-irq=%u token=%04X",
-                     pe_stats.token_commands, pe_stats.token_interrupts,
-                     pe_stats.finish_interrupts, pe_stats.token);
+        const GXSubmitStats gx = gx_submit_stats(gx_thread_submitter());
+        if (gx.failed) WHBLogPrintf("gx: submission stopped after %u rejected WGP bytes", gx.rejected_bytes);
     }
-    wii_mmio_set_wgp_sink(NULL, NULL);
-    if (!procui_shutdown) {
-        gx_submit_shutdown(&g_gx_submit);
-        if (texture.surface.image)
-            free(texture.surface.image);
-        if (xfbTexture.surface.image)
-            free(xfbTexture.surface.image);
-        GX2RDestroyBufferEx(&positionBuffer, 0);
-        GX2RDestroyBufferEx(&colourBuffer, 0);
-        GX2RDestroyBufferEx(&texCoordBuffer, 0);
-        GX2RDestroyBufferEx(&fsPosBuffer, 0);
-        GX2RDestroyBufferEx(&whiteBuffer, 0);
-        WHBGfxFreeShaderGroup(&group);
-    } else {
-        WHBLogPrint("exit: deferring live GX2 resource release to process teardown");
-    }
+    wii_cp_set_sink(NULL, NULL);
+    gx_thread_stop(false);
     free(g_dol_buf);
 
     if (g_disc_mounted) {
@@ -1187,10 +808,9 @@ exit:
     }
     ios_ipc_shutdown();
     wii_audio_shutdown();
+    ppc_xlate_shutdown();
     wii_mem_shutdown();
-    WHBGfxShutdown();
-    shutdownSdLog();
-    WHBLogUdpDeinit();
+    stopLog();
     WHBProcShutdown();
-    return result;
+    return 0;
 }
