@@ -65,14 +65,18 @@ static float read_scalar(const uint8_t *p, uint32_t fmt, uint32_t frac, bool byt
     }
 }
 
+// The WiiU widens colour components to 8 bits by repeating their high bits.
+static float expand5(uint32_t v) { v &= 0x1F; return (float)(v << 3 | v >> 2) / 255.0f; }
+static float expand6(uint32_t v) { v &= 0x3F; return (float)(v << 2 | v >> 4) / 255.0f; }
+
 // Expand one GX colour value to RGBA floats.
 static void read_color(const uint8_t *p, uint32_t comp, float out[4]) {
     switch (comp) {
     case 0: {  // RGB565
         uint32_t v = rd_be16(p);
-        out[0] = ((v >> 11) & 0x1F) * (1.0f / 31.0f);
-        out[1] = ((v >> 5) & 0x3F) * (1.0f / 63.0f);
-        out[2] = (v & 0x1F) * (1.0f / 31.0f);
+        out[0] = expand5(v >> 11);
+        out[1] = expand6(v >> 5);
+        out[2] = expand5(v);
         out[3] = 1.0f;
         break;
     }
@@ -93,10 +97,10 @@ static void read_color(const uint8_t *p, uint32_t comp, float out[4]) {
     }
     case 4: {  // RGBA6666
         uint32_t v = rd_be24(p);
-        out[0] = ((v >> 18) & 0x3F) * (1.0f / 63.0f);
-        out[1] = ((v >> 12) & 0x3F) * (1.0f / 63.0f);
-        out[2] = ((v >> 6) & 0x3F) * (1.0f / 63.0f);
-        out[3] = (v & 0x3F) * (1.0f / 63.0f);
+        out[0] = expand6(v >> 18);
+        out[1] = expand6(v >> 12);
+        out[2] = expand6(v >> 6);
+        out[3] = expand6(v);
         break;
     }
     default:  // RGBA8888
@@ -185,13 +189,14 @@ static const uint8_t *resolve_component(Cursor *c, uint32_t vcf, uint32_t data_b
     return p;
 }
 
-static bool load_normals(Cursor *c, uint32_t vcf, uint32_t fmt, uint32_t frac,
-                         bool byte_dequant, uint32_t nbt, uint32_t index3,
+static bool load_normals(Cursor *c, uint32_t vcf, uint32_t fmt, uint32_t nbt, uint32_t index3,
                          const GXArrayTable *arr, GXGuestRead read, void *user,
                          float *out) {
     if (vcf == VCF_NONE) return true;
     const uint32_t cb = comp_bytes(fmt);
     const uint32_t groups = nbt ? 3u : 1u;
+    static const uint8_t kFrac[4] = {7, 6, 15, 14};
+    const uint32_t frac = fmt < 4 ? kFrac[fmt] : 0;
     if (nbt && index3) {
         for (uint32_t g = 0; g < groups; ++g) {
             const uint8_t *p = resolve_component(c, vcf, 3u * cb, GX_ARRAY_NORMAL,
@@ -199,7 +204,7 @@ static bool load_normals(Cursor *c, uint32_t vcf, uint32_t fmt, uint32_t frac,
             if (!p) return false;
             if (!out) continue;
             for (uint32_t e = 0; e < 3; ++e)
-                out[g * 3u + e] = read_scalar(p + e * cb, fmt, frac, byte_dequant);
+                out[g * 3u + e] = read_scalar(p + e * cb, fmt, frac, true);
         }
         return true;
     }
@@ -210,8 +215,7 @@ static bool load_normals(Cursor *c, uint32_t vcf, uint32_t fmt, uint32_t frac,
     if (!out) return true;
     for (uint32_t g = 0; g < groups; ++g)
         for (uint32_t e = 0; e < 3; ++e)
-            out[g * 3u + e] = read_scalar(p + (g * 3u + e) * cb, fmt, frac,
-                                           byte_dequant);
+            out[g * 3u + e] = read_scalar(p + (g * 3u + e) * cb, fmt, frac, true);
     return true;
 }
 
@@ -277,7 +281,7 @@ size_t gx_vertex_load(const GXFifoState *st, uint8_t vat, const GXArrayTable *ar
             }
         }
 
-        if (!load_normals(&c, nrm_vcf, nrm_fmt, 0, byte_dequant, nrm_nbt, nrm_idx3,
+        if (!load_normals(&c, nrm_vcf, nrm_fmt, nrm_nbt, nrm_idx3,
                           arr, read, user,
                           normal_out ? normal_out + (size_t)v * 9u : NULL))
             return 0;
