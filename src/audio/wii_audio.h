@@ -40,7 +40,7 @@ typedef struct {
 bool wii_audio_is_mmio(uint32_t ea);
 void wii_audio_reset(void);
 
-// Set up the Cafe AX output voice after guest memory and the application's process
+// Set up mixing and Cafe AX output after guest memory and the application's process
 // services are ready.
 bool wii_audio_init(void);
 void wii_audio_shutdown(void);
@@ -50,10 +50,10 @@ uint32_t wii_audio_read(uint32_t ea, uint32_t size);
 
 bool wii_audio_ai_irq_pending(void);
 bool wii_audio_dsp_irq_pending(void);
+void wii_audio_raise_dsp_interrupt(void);
 
-// Advance the devices from wall-clock time.
 void wii_audio_tick(void);
-// Advance by an exact number of 32 kHz frames.
+
 void wii_audio_advance(uint32_t frames);
 void wii_audio_advance_guest_cycles(uint32_t cycles);
 
