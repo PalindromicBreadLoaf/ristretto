@@ -56,8 +56,8 @@ bool gx_state_efb_has_alpha(const GXRenderState *state) {
 void gx_state_reset(GXRenderState *state) {
     memset(state, 0, sizeof(*state));
     state->scissor_tl = 342u | (342u << 12);
-    state->scissor_br = (342u + GX_EFB_WIDTH - 1u) |
-                        ((342u + GX_EFB_HEIGHT - 1u) << 12);
+    state->scissor_br = (342u + GX_EFB_HEIGHT - 1u) |
+                        ((342u + GX_EFB_WIDTH - 1u) << 12);
     state->scissor_offset = 171u | (171u << 10);
     state->efb_wh = (GX_EFB_WIDTH - 1u) | ((GX_EFB_HEIGHT - 1u) << 10);
     state->alpha_compare = (7u << 16) | (7u << 19);
@@ -194,10 +194,10 @@ static uint32_t clamp_u32(int32_t value, uint32_t limit) {
 void gx_state_scissor(const GXRenderState *state, GXScissorState *out) {
     const int32_t xoff = (int32_t)((state->scissor_offset & 0x1FFu) << 1);
     const int32_t yoff = (int32_t)(((state->scissor_offset >> 10) & 0x1FFu) << 1);
-    const int32_t left = (int32_t)(state->scissor_tl & 0x7FFu) - xoff;
-    const int32_t top = (int32_t)((state->scissor_tl >> 12) & 0x7FFu) - yoff;
-    const int32_t right = (int32_t)(state->scissor_br & 0x7FFu) - xoff;
-    const int32_t bottom = (int32_t)((state->scissor_br >> 12) & 0x7FFu) - yoff;
+    const int32_t left = (int32_t)((state->scissor_tl >> 12) & 0x7FFu) - xoff;
+    const int32_t top = (int32_t)(state->scissor_tl & 0x7FFu) - yoff;
+    const int32_t right = (int32_t)((state->scissor_br >> 12) & 0x7FFu) - xoff;
+    const int32_t bottom = (int32_t)(state->scissor_br & 0x7FFu) - yoff;
 
     const uint32_t x0 = clamp_u32(left, GX_EFB_WIDTH);
     const uint32_t y0 = clamp_u32(top, GX_EFB_HEIGHT);
@@ -421,12 +421,12 @@ int gx_state_selftest(void) {
     if (!blend.dual_source_alpha || blend.src_color != GX2_BLEND_MODE_SRC1_ALPHA)
         return 0;
 
-    gx_state_apply_bp(&st, GX_BP_SCISSORTL, 342u | (342u << 12));
-    gx_state_apply_bp(&st, GX_BP_SCISSORBR, 981u | (869u << 12));
+    gx_state_apply_bp(&st, GX_BP_SCISSORTL, 344u | (346u << 12));
+    gx_state_apply_bp(&st, GX_BP_SCISSORBR, 797u | (981u << 12));
     gx_state_apply_bp(&st, GX_BP_SCISSOROFFSET, 171u | (171u << 10));
     GXScissorState scissor;
     gx_state_scissor(&st, &scissor);
-    if (scissor.x != 0 || scissor.y != 0 || scissor.width != 640 || scissor.height != 528)
+    if (scissor.x != 4 || scissor.y != 2 || scissor.width != 636 || scissor.height != 454)
         return 0;
 
     gx_state_apply_bp(&st, GX_BP_SCISSOROFFSET, 0);

@@ -20,10 +20,15 @@ enum {
     GX_BP_GENMODE       = 0x00,
     GX_BP_SCISSORTL     = 0x20,
     GX_BP_SCISSORBR     = 0x21,
+    GX_BP_LINE_POINT_SIZE = 0x22,
+    GX_BP_COORD_SIZE    = 0x30,
     GX_BP_ZMODE         = 0x40,
     GX_BP_BLENDMODE     = 0x41,
     GX_BP_CONSTANTALPHA = 0x42,
     GX_BP_ZCOMPARE      = 0x43,
+    GX_BP_PE_DONE       = 0x45,
+    GX_BP_PE_TOKEN      = 0x47,
+    GX_BP_PE_TOKEN_INT  = 0x48,
     GX_BP_EFB_TL        = 0x49,
     GX_BP_EFB_WH        = 0x4A,
     GX_BP_EFB_ADDR      = 0x4B,
@@ -36,7 +41,9 @@ enum {
     GX_BP_COPYFILTER0   = 0x53,
     GX_BP_COPYFILTER1   = 0x54,
     GX_BP_SCISSOROFFSET = 0x59,
+    GX_BP_TEV_COLOR     = 0xE0,   // red and alpha, then blue and green, for each of four
     GX_BP_ALPHACOMPARE  = 0xF3,
+    GX_BP_MASK          = 0xFE,
 };
 
 // Latest raw values of the render-state BP registers.
