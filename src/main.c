@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <proc_ui/procui.h>
+#include <vpad/input.h>
 #include <whb/proc.h>
 #include <whb/log.h>
 #include <whb/sdcard.h>
@@ -50,6 +51,7 @@ static Disc g_disc;
 static bool g_disc_mounted;
 static bool g_sd_mounted;
 static bool g_have_common_keys;
+static const char *g_boot_problem;
 
 static bool ensureSdCardMounted(void) {
     if (g_sd_mounted) return true;
@@ -427,6 +429,7 @@ static void mountDisc(void) {
     if (!g_disc_path[0]) return;
     if (!disc_open_file(&g_disc, g_disc_path)) {
         WHBLogPrintf("disc: cannot open %s", g_disc_path);
+        g_boot_problem = "The disc image could not be opened.";
         return;
     }
 
@@ -439,17 +442,21 @@ static void mountDisc(void) {
 
     if (!g_disc.is_wii) {
         WHBLogPrint("disc: GC image mounted");
+        g_boot_problem = "GameCube games are not supported yet.";
         return;
     }
 
     uint64_t part;
     if (!disc_find_game_partition(&g_disc, &part)) {
         WHBLogPrint("disc: no data partition found");
+        g_boot_problem = "The disc image has no game in it.";
         return;
     }
     if (!disc_open_partition(&g_disc, part)) {
         WHBLogPrintf("disc: open partition @0x%llx failed",
                      (unsigned long long)part);
+        g_boot_problem = g_have_common_keys ? "The disc image could not be decrypted."
+                                            : "The Wii common key could not be read. Is Aroma up to date?";
         return;
     }
 
@@ -458,6 +465,7 @@ static void mountDisc(void) {
     uint8_t boot[0x20];
     if (!disc_read_partition(&g_disc, 0, boot, sizeof(boot))) {
         WHBLogPrint("disc: decrypted partition read failed");
+        g_boot_problem = "The disc image could not be read.";
         return;
     }
     // Decrypted partition data opens with boot.bin.
@@ -529,18 +537,27 @@ int main(int argc, char **argv) {
     if (choice != LAUNCHER_CLOSED) {
         g_guest_xfb = LAUNCHER_XFB_EA;
         startGuest();
-        if (!g_guest_run.active)
-            launcher_message(choice == LAUNCHER_PICKED ? "This game could not be started" : "No games found",
-                             choice == LAUNCHER_PICKED ? "See ristretto-debug.log on the SD card."
-                                                       : "Put .wbfs files in wiiu/apps/ristretto/wbfs.");
+        if (!g_guest_run.active) {
+            if (choice == LAUNCHER_PICKED)
+                launcher_failure("This game could not be started",
+                                 g_boot_problem ? g_boot_problem : "See ristretto-debug.log for more info.");
+            else if (g_sd_mounted)
+                launcher_failure("No games found", "Put .wbfs or .iso files in the wbfs folder of the SD card.");
+            else
+                launcher_failure("No SD card", "The SD card could not be read.");
+        }
     }
     while (choice != LAUNCHER_CLOSED && processRunning()) {
-        gx_thread_set_display(g_guest_xfb, wii_vi_active_lines(), !g_guest_run.active);
         if (!g_guest_run.active) {
+            // The HOME button may go unnoticed in a title that never reads the GamePad.
+            VPADStatus pad;
+            VPADReadError error;
+            VPADRead(VPAD_CHAN_0, &pad, 1, &error);
             OSSleepTicks(OSMillisecondsToTicks(GAMEPAD_POLL_MS));
             continue;
         }
 
+        gx_thread_set_display(g_guest_xfb, wii_vi_active_lines(), false);
         const OSTime now = raiseGuestTimeLimit();
         static OSTime next_poll;
         if (now >= next_poll) {
@@ -553,6 +570,11 @@ int main(int argc, char **argv) {
         while (g_guest_run.active && !caught_up && OSGetTime() < slice_deadline) {
             caught_up = runGuestSlice(GUEST_SLICE_CYCLES);
             gx_thread_set_display(g_guest_xfb, wii_vi_active_lines(), false);
+        }
+        if (!g_guest_run.active) {
+            g_guest_xfb = LAUNCHER_XFB_EA;
+            audio_out_silence();
+            launcher_failure("The game has stopped", "See ristretto-debug.log for info.");
         }
 
         static OSTime next_progress;

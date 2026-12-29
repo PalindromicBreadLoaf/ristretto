@@ -36,7 +36,7 @@
 
 #define LAST_GAME_FILE "/wiiu/apps/ristretto/last-game.txt"
 
-enum { BACKGROUND = 0x14161C, BAR = 0x2F4A7A, WHITE = 0xF2F2F2, GREY = 0x9AA0AC };
+enum { BLACK = 0x000000, BACKGROUND = 0x14161C, BAR = 0x2F4A7A, WHITE = 0xF2F2F2, GREY = 0x9AA0AC };
 
 static MenuGame s_games[MAX_GAMES];
 static uint32_t s_count;
@@ -89,11 +89,19 @@ static void show(void) {
     gx_thread_set_display(LAUNCHER_XFB_EA, HEIGHT, false);
 }
 
-void launcher_message(const char *title, const char *detail) {
+void launcher_failure(const char *title, const char *detail) {
+    WHBLogPrintf("launcher: %s. %s", title, detail);
     if (!ui_open()) return;
     fill(0, 0, WIDTH, HEIGHT, BACKGROUND);
     draw_text(MARGIN, 230, 26, WHITE, title);
     draw_text(MARGIN, 264, 16, GREY, detail);
+    draw_text(MARGIN, HEIGHT - 32u, 15, GREY, "Press HOME to close Ristretto.");
+    show();
+}
+
+static void show_black(void) {
+    if (!ui_open()) return;
+    fill(0, 0, WIDTH, HEIGHT, BLACK);
     show();
 }
 
@@ -180,7 +188,7 @@ static LauncherResult start_game(const char *last, uint32_t selected, char *path
     snprintf(path, path_size, "%s", game->path);
     remember_game(last, path);
     WHBLogPrintf("launcher: starting %s (%s)", game->disc.title, path);
-    launcher_message(game->disc.title, "Loading...");
+    show_black();
     return LAUNCHER_PICKED;
 }
 

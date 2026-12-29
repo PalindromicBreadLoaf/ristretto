@@ -19,6 +19,6 @@ typedef enum {
 
 LauncherResult launcher_run(const char *sd, bool (*running)(void), char *path, size_t path_size);
 
-void launcher_message(const char *title, const char *detail);
+void launcher_failure(const char *title, const char *detail);
 
 #endif  // RISTRETTO_UI_LAUNCHER_H
