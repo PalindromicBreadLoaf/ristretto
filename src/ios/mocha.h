@@ -22,6 +22,9 @@ MochaStatus mocha_init(void);
 
 MochaStatus mocha_unlock_fsa_client(FSAClientHandle client);
 
+// Fetch keys from the console.
+MochaStatus mocha_read_common_keys(uint8_t wii[16], uint8_t korean[16]);
+
 void mocha_deinit(void);
 
 #endif  // RISTRETTO_IOS_MOCHA_H

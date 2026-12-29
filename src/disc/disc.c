@@ -29,15 +29,17 @@
 #define WBFS_MAX_SECTOR_SHIFT   31u
 #define WII_DISC_SIZE ((uint64_t)143432u * 2u * DISC_BLOCK_TOTAL)
 
-// Wii common key.
-static const uint8_t kWiiCommonKey[16] = {
-    0xeb, 0xe4, 0x2a, 0x22, 0x5e, 0x85, 0x93, 0xe4,
-    0x48, 0xd9, 0xc5, 0x45, 0x73, 0x81, 0xaa, 0xf7,
-};
+static uint8_t s_common_keys[DISC_COMMON_KEYS][AES_KEY_SIZE];
+static bool s_have_common_keys;
 
 #define PART_FST_ADDR 0x424u
 #define FST_ENTRY     12u
 #define FST_LIMIT     (8u * 1024u * 1024u)
+
+void disc_set_common_keys(const uint8_t keys[DISC_COMMON_KEYS][AES_KEY_SIZE]) {
+    memcpy(s_common_keys, keys, sizeof s_common_keys);
+    s_have_common_keys = true;
+}
 
 static uint32_t be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -344,14 +346,13 @@ bool disc_open_partition(Disc *d, uint64_t part_offset) {
     if (!disc_read_raw(d, part_offset + TICKET_TITLE_ID, title_id, 8)) return false;
     if (!disc_read_raw(d, part_offset + TICKET_KEY_INDEX, &key_index, 1)) return false;
 
-    // TODO: common-key index 1 (Korean) and 2 (vWii)
-    if (key_index != 0) return false;
+    if (key_index >= DISC_COMMON_KEYS || !s_have_common_keys) return false;
 
     uint8_t iv[16] = {0};
     memcpy(iv, title_id, 8);  // IV = title id
 
     AesKey common;
-    aes128_set_key(&common, kWiiCommonKey);
+    aes128_set_key(&common, s_common_keys[key_index]);
     uint8_t title_key[16];
     aes128_cbc_decrypt(&common, iv, enc_key, title_key, 16);
     aes128_set_key(&d->part_key, title_key);
@@ -491,6 +492,11 @@ bool disc_selftest(void) {
     if (!img) return false;
     uint8_t *wbfs = NULL;
     Disc d = {0};
+    static const uint8_t test_keys[DISC_COMMON_KEYS][AES_KEY_SIZE] = {"first common key", "other common key"};
+    uint8_t real_keys[DISC_COMMON_KEYS][AES_KEY_SIZE];
+    const bool had_keys = s_have_common_keys;
+    memcpy(real_keys, s_common_keys, sizeof real_keys);
+    disc_set_common_keys(test_keys);
 
     bool ok = false;
     do {
@@ -513,7 +519,7 @@ bool disc_selftest(void) {
         memcpy(iv_tk, title_id, 8);
 
         AesKey common;
-        aes128_set_key(&common, kWiiCommonKey);
+        aes128_set_key(&common, test_keys[0]);
         aes128_cbc_encrypt(&common, iv_tk, plain_title_key,
                            img + ST_PART_OFF + TICKET_TITLE_KEY, 16);
         memcpy(img + ST_PART_OFF + TICKET_TITLE_ID, title_id, 8);
@@ -549,6 +555,14 @@ bool disc_selftest(void) {
         if (memcmp(got, payload, sizeof(got)) != 0) break;
         if (!disc_read_partition(&d, 0x1000, got, sizeof(got))) break;
         if (memcmp(got, payload + 0x1000, sizeof(got)) != 0) break;
+
+        aes128_set_key(&common, test_keys[1]);
+        aes128_cbc_encrypt(&common, iv_tk, plain_title_key, img + ST_PART_OFF + TICKET_TITLE_KEY, 16);
+        img[ST_PART_OFF + TICKET_KEY_INDEX] = DISC_COMMON_KEYS;
+        if (disc_open_partition(&d, part)) break;
+        img[ST_PART_OFF + TICKET_KEY_INDEX] = 1;
+        if (!disc_open_partition(&d, part) || !disc_read_partition(&d, 0, got, sizeof(got)) ||
+            memcmp(got, payload, sizeof(got)) != 0) break;
         disc_close(&d);
 
         const uint8_t wbfs_shift = 17;
@@ -590,5 +604,7 @@ bool disc_selftest(void) {
     disc_close(&d);
     free(wbfs);
     free(img);
+    memcpy(s_common_keys, real_keys, sizeof s_common_keys);
+    s_have_common_keys = had_keys;
     return ok;
 }

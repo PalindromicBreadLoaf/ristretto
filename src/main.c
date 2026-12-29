@@ -35,6 +35,7 @@
 #include "input/gamepad.h"
 #include "input/wiimote.h"
 #include "ios/ios_ipc.h"
+#include "ios/mocha.h"
 #include "mem/wii_memory.h"
 #include "mem/wii_cp.h"
 #include "mem/wii_mmio.h"
@@ -48,6 +49,7 @@ static long     g_dol_len = 0;
 static Disc g_disc;
 static bool g_disc_mounted;
 static bool g_sd_mounted;
+static bool g_have_common_keys;
 
 static bool ensureSdCardMounted(void) {
     if (g_sd_mounted) return true;
@@ -96,6 +98,15 @@ static void gxNotifyBp(void *user, uint8_t command, uint32_t value) {
     (void)user;
     gx_peek_notify_bp(command, value);
     wii_pe_notify_bp(command, value);
+}
+
+static void loadCommonKeys(void) {
+    uint8_t keys[DISC_COMMON_KEYS][AES_KEY_SIZE];
+    const MochaStatus status = mocha_read_common_keys(keys[0], keys[1]);
+    g_have_common_keys = status == MOCHA_OK;
+    if (g_have_common_keys) disc_set_common_keys(keys);
+    else WHBLogPrintf("disc: the console's common keys are not available (%d)", (int)status);
+    memset(keys, 0, sizeof keys);
 }
 
 static void tryLoadDolFromSd(void) {
@@ -511,6 +522,7 @@ int main(int argc, char **argv) {
     wii_mem_setup_lowmem();
     wii_mem_log_layout();
     wii_audio_reset();
+    loadCommonKeys();
     gx_thread_follow_procui();
     const LauncherResult choice = launcher_run(WHBGetSdCardMountPath(), processRunning, g_disc_path,
                                                sizeof(g_disc_path));

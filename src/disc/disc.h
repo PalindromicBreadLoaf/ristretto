@@ -20,6 +20,7 @@
 #define DISC_BLOCK_DATA       0x7C00u   // decrypted payload per cluster
 #define DISC_MAX_BACKING_FILES 10u
 #define DISC_RUN_CLUSTERS     16u
+#define DISC_COMMON_KEYS      2u
 
 typedef struct {
     FILE          *file;   // first file-backed image
@@ -54,6 +55,8 @@ typedef struct {
     uint64_t run_first;
     uint32_t run_count;
 } Disc;
+
+void disc_set_common_keys(const uint8_t keys[DISC_COMMON_KEYS][AES_KEY_SIZE]);
 
 // Attach a backing image and parse the disc header.
 bool disc_open_memory(Disc *d, const uint8_t *image, uint64_t size);

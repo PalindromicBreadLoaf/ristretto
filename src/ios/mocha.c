@@ -5,11 +5,18 @@
 
 #include <coreinit/ios.h>
 
+#include <string.h>
+
 #define IPC_CUSTOM_GET_MOCHA_API_VERSION 0xF8
 
 #define MOCHA_API_MAGIC 0xCAFEBABE
 
 #define MOCHA_IOCTL_FSA_UNLOCK 0x28
+#define MOCHA_IOCTL_READ_OTP   0x08
+
+#define OTP_SIZE       0x400u
+#define OTP_WII_KEY    0x014u
+#define OTP_KOREAN_KEY 0x348u
 
 #define IPC_BUF_ALIGN 0x40
 
@@ -78,6 +85,25 @@ MochaStatus mocha_unlock_fsa_client(FSAClientHandle client) {
     if (res == -5)
         return MOCHA_MAX_CLIENT;
     return MOCHA_ERROR;
+}
+
+MochaStatus mocha_read_common_keys(uint8_t wii[16], uint8_t korean[16]) {
+    static const uint8_t blank[16];
+    static uint8_t otp[OTP_SIZE] __attribute__((aligned(IPC_BUF_ALIGN)));
+    const bool opened = !s_init_done;
+    MochaStatus status = mocha_init();
+    if (status != MOCHA_OK) return status;
+
+    if (IOS_Ioctl(s_hax_fd, MOCHA_IOCTL_READ_OTP, NULL, 0, otp, sizeof otp) != IOS_ERROR_OK ||
+        memcmp(otp + OTP_WII_KEY, blank, sizeof blank) == 0) {
+        status = MOCHA_ERROR;
+    } else {
+        memcpy(wii, otp + OTP_WII_KEY, 16);
+        memcpy(korean, otp + OTP_KOREAN_KEY, 16);
+    }
+    memset(otp, 0, sizeof otp);
+    if (opened) mocha_deinit();
+    return status;
 }
 
 void mocha_deinit(void) {
