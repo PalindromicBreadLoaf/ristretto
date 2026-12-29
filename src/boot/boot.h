@@ -12,6 +12,9 @@
 
 // Finalises the low-MEM1 boot parameters a game reads at startup.
 
+// How much MEM1 a game gets under a specific IOS.
+void boot_apply_ios_memory_layout(uint32_t ios);
+
 // disc_id6 is the 6-char game code
 void boot_apply_params(const DolLoadResult *dol, const char *disc_id6);
 

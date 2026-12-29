@@ -61,42 +61,73 @@ static uint32_t align_up(uint32_t v, uint32_t a) {
     return (v + (a - 1)) & ~(a - 1);
 }
 
-static uint32_t ios_build_version(uint32_t ios) {
-    switch (ios) {
-    case 50: return 0x00321319u;
-    case 51: return 0x00331219u;
-    case 52: return 0x0034161Du;
-    case 53: return 0x0035161Fu;
-    case 55: return 0x0037161Fu;
-    case 56: return 0x0038161Eu;
-    case 57: return 0x0039171Fu;
-    case 58: return 0x003A1820u;
-    case 59: return 0x003B2421u;
-    case 60: return 0x003C181Eu;
-    case 61: return 0x003D161Eu;
-    case 62: return 0x003E191Eu;
-    case 70: return 0x00461A1Fu;
-    case 80: return 0x00501B20u;
-    default: return ios;
+typedef struct {
+    uint32_t version;
+    uint32_t date;
+    uint32_t mem2_end;
+} IosBuild;
+
+static const IosBuild kIosBuilds[] = {
+    {0x00040003u, 0x00081006u, 0x93400000u},
+    {0x0009040Au, 0x00030110u, 0x93400000u},
+    {0x000B000Au, 0x00102506u, 0x93400000u},
+    {0x000C020Eu, 0x00030110u, 0x93400000u},
+    {0x000D0408u, 0x00030110u, 0x93400000u},
+    {0x000E0408u, 0x00030110u, 0x93400000u},
+    {0x000F0408u, 0x00030110u, 0x93400000u},
+    {0x00110408u, 0x00030110u, 0x93400000u},
+    {0x0014000Cu, 0x00102506u, 0x93400000u},
+    {0x0015040Fu, 0x00030110u, 0x93400000u},
+    {0x0016050Eu, 0x00030110u, 0x93400000u},
+    {0x001C070Fu, 0x00030110u, 0x93800000u},
+    {0x001E0A10u, 0x00040308u, 0x93600000u},
+    {0x001F0E18u, 0x00030110u, 0x93600000u},
+    {0x00210E18u, 0x00030110u, 0x93600000u},
+    {0x00220E18u, 0x00030110u, 0x93600000u},
+    {0x00230E18u, 0x00030110u, 0x93600000u},
+    {0x00240E18u, 0x00030110u, 0x93600000u},
+    {0x0025161Fu, 0x00030110u, 0x93600000u},
+    {0x0026101Cu, 0x00030110u, 0x93600000u},
+    {0x00280911u, 0x00022308u, 0x93600000u},
+    {0x00290E17u, 0x00030110u, 0x93600000u},
+    {0x002B0E17u, 0x00030110u, 0x93600000u},
+    {0x002D0E17u, 0x00030110u, 0x93600000u},
+    {0x002E0E17u, 0x00030110u, 0x93600000u},
+    {0x0030101Cu, 0x00030110u, 0x93600000u},
+    {0x00321319u, 0x00101008u, 0x93600000u},
+    {0x00331219u, 0x00071108u, 0x93600000u},
+    {0x0034161Du, 0x00101008u, 0x93600000u},
+    {0x0035161Fu, 0x00030110u, 0x93600000u},
+    {0x0037161Fu, 0x00030110u, 0x93600000u},
+    {0x0038161Eu, 0x00030110u, 0x93600000u},
+    {0x0039171Fu, 0x00030110u, 0x93600000u},
+    {0x003A1820u, 0x00030110u, 0x93600000u},
+    {0x003B2421u, 0x00101811u, 0x93600000u},
+    {0x003C181Eu, 0x00112408u, 0x93600000u},
+    {0x003D161Eu, 0x00030110u, 0x93600000u},
+    {0x003E191Eu, 0x00022712u, 0x93600000u},
+    {0x00461A1Fu, 0x00060309u, 0x93600000u},
+    {0x00501B20u, 0x00030310u, 0x93600000u},
+};
+
+#define IOS_DEFAULT 58u
+
+static IosBuild ios_build(uint32_t ios) {
+    IosBuild fallback = {0};
+    for (uint32_t i = 0; i < sizeof kIosBuilds / sizeof kIosBuilds[0]; ++i) {
+        if (kIosBuilds[i].version >> 16 == ios) return kIosBuilds[i];
+        if (kIosBuilds[i].version >> 16 == IOS_DEFAULT) fallback = kIosBuilds[i];
     }
+    WHBLogPrintf("boot: IOS%u is unknown. Presenting as IOS%u", ios, IOS_DEFAULT);
+    fallback.version = ios << 16 | (fallback.version & 0xFFFFu);
+    return fallback;
 }
 
-static uint32_t ios_build_date(uint32_t ios) {
-    switch (ios) {
-    case 50: case 52: return 0x00101008u;
-    case 51: return 0x00071108u;
-    case 53: case 55: case 56: case 57: case 58: case 61: return 0x00030110u;
-    case 59: return 0x00101811u;
-    case 60: return 0x00112408u;
-    case 62: return 0x00022712u;
-    case 70: return 0x00060309u;
-    case 80: return 0x00030310u;
-    default: return 0;
-    }
-}
-
-static void boot_apply_ios_memory_layout(uint32_t ios) {
+void boot_apply_ios_memory_layout(uint32_t ios) {
     const uint32_t placeholder = 0xDEADBEEFu;
+    const IosBuild build = ios_build(ios);
+    const uint32_t ipc_buffer = build.mem2_end - 0x20000u;
+    const bool reserves = ios >= 28u;
 
     wii_write_u32(IOS_MEM1_SIZE, WII_MEM1_SIZE);
     wii_write_u32(IOS_MEM1_SIM_SIZE, WII_MEM1_SIZE);
@@ -106,18 +137,18 @@ static void boot_apply_ios_memory_layout(uint32_t ios) {
     wii_write_u32(IOS_MEM1_PLACEHOLDER, placeholder);
     wii_write_u32(IOS_MEM2_SIZE, WII_MEM2_SIZE);
     wii_write_u32(IOS_MEM2_SIM_SIZE, WII_MEM2_SIZE);
-    wii_write_u32(IOS_MEM2_END, 0x93600000u);
+    wii_write_u32(IOS_MEM2_END, build.mem2_end);
     wii_write_u32(IOS_MEM2_ARENA_LO, 0x90000800u);
-    wii_write_u32(IOS_MEM2_ARENA_HI, 0x935E0000u);
+    wii_write_u32(IOS_MEM2_ARENA_HI, ipc_buffer);
     wii_write_u32(IOS_MEM2_PLACEHOLDER, placeholder);
-    wii_write_u32(IOS_IPC_BUFFER_LO, 0x935E0000u);
-    wii_write_u32(IOS_IPC_BUFFER_HI, 0x93600000u);
+    wii_write_u32(IOS_IPC_BUFFER_LO, ipc_buffer);
+    wii_write_u32(IOS_IPC_BUFFER_HI, build.mem2_end);
     wii_write_u32(IOS_HOLLYWOOD_REVISION, 0x00000011u);
     wii_write_u32(IOS_PLACEHOLDER_3, placeholder);
-    wii_write_u32(OSBOOTINFO_IOS_VERSION, ios_build_version(ios));
-    wii_write_u32(IOS_BUILD_DATE, ios_build_date(ios));
-    wii_write_u32(IOS_RESERVED_LO, 0x93600000u);
-    wii_write_u32(IOS_RESERVED_HI, 0x93620000u);
+    wii_write_u32(OSBOOTINFO_IOS_VERSION, build.version);
+    wii_write_u32(IOS_BUILD_DATE, build.date);
+    wii_write_u32(IOS_RESERVED_LO, reserves ? build.mem2_end : placeholder);
+    wii_write_u32(IOS_RESERVED_HI, reserves ? build.mem2_end + 0x20000u : placeholder);
     wii_write_u32(IOS_PLACEHOLDER_4, placeholder);
     wii_write_u32(IOS_PLACEHOLDER_5, placeholder);
     wii_write_u32(IOS_RAM_VENDOR, 0x0000FF01u);
