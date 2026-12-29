@@ -51,7 +51,7 @@ void cpu_exec_probe(CpuCodegenInfo *out) {
                  out->available ? "(available)" : "(UNAVAILABLE)");
 }
 
-static int codegenThreadEntry(int argc, const char **argv) {
+static int codegenThreadEntry(int argc, void *argv) {
     (void)argc;
     (void)argv;
 
@@ -157,7 +157,7 @@ static BOOL psProgramHandler(OSContext *ctx) {
 static CpuPsStatus  s_ps_status;
 static float        s_ps_result;
 
-static int psThreadEntry(int argc, const char **argv) {
+static int psThreadEntry(int argc, void *argv) {
     (void)argc;
     (void)argv;
 
@@ -244,7 +244,7 @@ static BOOL privProgramHandler(OSContext *ctx) {
 static CpuPrivStatus s_priv_status;
 static uint32_t      s_priv_value;
 
-static int privThreadEntry(int argc, const char **argv) {
+static int privThreadEntry(int argc, void *argv) {
     (void)argc;
     (void)argv;
 
