@@ -32,6 +32,7 @@ enum {
 // Export destination types (CF_ALLOC_EXPORT TYPE field).
 enum {
     R700_EXPORT_PIXEL = 0,
+    R700_EXPORT_DEPTH = 61,
     R700_EXPORT_POS   = 1,
     R700_EXPORT_PARAM = 2,
 };
@@ -43,9 +44,19 @@ enum {
     R700_OP2_MUL_IEEE = 0x002,
     R700_OP2_MAX      = 0x003,
     R700_OP2_MIN      = 0x004,
+    R700_OP2_FRACT    = 0x010,
+    R700_OP2_RNDNE    = 0x013,
     R700_OP2_FLOOR    = 0x014,
+    R700_OP2_MOVA_FLOOR = 0x016,
     R700_OP2_MOV      = 0x019,
     R700_OP2_KILLE    = 0x02C,
+    R700_OP2_KILLGT   = 0x02D,
+    R700_OP2_KILLGE   = 0x02E,
+    R700_OP2_KILLNE   = 0x02F,
+    R700_OP2_DOT4     = 0x050,
+    R700_OP2_EXP_IEEE   = 0x061,
+    R700_OP2_RECIP_IEEE = 0x066,
+    R700_OP2_RECIPSQRT_IEEE = 0x069,
 };
 
 // ALU OP3 opcodes.
@@ -120,10 +131,13 @@ R700Inst128 r700_tex_sample(uint32_t resource_id, uint32_t sampler_id,
                             uint32_t src_gpr, uint32_t dst_gpr,
                             const uint8_t coord_sel[4], const uint8_t dst_sel[4]);
 
+
+bool r700_alu_schedule(R700Inst64 *body, uint32_t slots);
+
 // Program assembler
 
-#define R700_PROG_MAX_CF     64
-#define R700_PROG_MAX_CLAUSE 64
+#define R700_PROG_MAX_CF     128
+#define R700_PROG_MAX_CLAUSE 128
 
 typedef struct {
     uint8_t *buf;

@@ -129,6 +129,91 @@ R700Inst128 r700_tex_sample(uint32_t resource_id, uint32_t sampler_id,
     return out;
 }
 
+typedef struct { uint32_t sel, chan; } AluRead;
+
+static uint32_t alu_reads(R700Inst64 inst, AluRead out[3])
+{
+    out[0] = (AluRead){inst.w0 & 0x1FFu, (inst.w0 >> 10) & 3u};
+    out[1] = (AluRead){(inst.w0 >> 13) & 0x1FFu, (inst.w0 >> 23) & 3u};
+    if (((inst.w1 >> 15) & 7u) == 0) return 2;
+    out[2] = (AluRead){inst.w1 & 0x1FFu, (inst.w1 >> 10) & 3u};
+    return 3;
+}
+
+static bool is_transcendental(R700Inst64 inst)
+{
+    const uint32_t op = (inst.w1 >> 7) & 0x7FFu;
+    return ((inst.w1 >> 15) & 7u) == 0 &&
+           (op == R700_OP2_EXP_IEEE || op == R700_OP2_RECIP_IEEE);
+}
+
+// Each of the three read cycles fetches one GPR per channel.
+static bool assign_bank_swizzles(R700Inst64 *group, uint32_t count, uint32_t slot,
+                                 const uint8_t ports[3][4])
+{
+    static const uint8_t kCycle[6][3] = {
+        {0, 1, 2}, {0, 2, 1}, {1, 2, 0}, {1, 0, 2}, {2, 0, 1}, {2, 1, 0},
+    };
+    if (slot == count) return true;
+    AluRead read[3];
+    const uint32_t reads = alu_reads(group[slot], read);
+    for (uint32_t swizzle = 0; swizzle < 6; ++swizzle) {
+        uint8_t next[3][4];
+        memcpy(next, ports, sizeof(next));
+        bool fits = true;
+        for (uint32_t i = 0; i < reads && fits; ++i) {
+            if (read[i].sel >= 128u) continue;
+            uint8_t *port = &next[kCycle[swizzle][i]][read[i].chan];
+            fits = *port == 0xFFu || *port == read[i].sel;
+            *port = (uint8_t)read[i].sel;
+        }
+        if (!fits || !assign_bank_swizzles(group, count, slot + 1, next)) continue;
+        group[slot].w1 = (group[slot].w1 & ~(7u << 18)) | (swizzle << 18);
+        return true;
+    }
+    return false;
+}
+
+bool r700_alu_schedule(R700Inst64 *body, uint32_t slots)
+{
+    for (uint32_t at = 0; at < slots;) {
+        uint32_t count = 0, literals = 0, constants = 0;
+        uint32_t constant[2] = {0};
+        int32_t last_chan = -1;
+        bool last = false;
+        while (!last) {
+            if (at + count >= slots || count == 4) return false;
+            const R700Inst64 inst = body[at + count];
+            const int32_t chan = (int32_t)((inst.w1 >> 29) & 3u);
+            last = inst.w0 >> 31;
+            if (chan <= last_chan || (is_transcendental(inst) && !(count == 0 && last)))
+                return false;
+            last_chan = chan;
+
+            AluRead read[3];
+            const uint32_t reads = alu_reads(inst, read);
+            for (uint32_t i = 0; i < reads; ++i) {
+                if (read[i].sel == R700_ALU_SRC_LITERAL && read[i].chan / 2u + 1u > literals)
+                    literals = read[i].chan / 2u + 1u;
+                if (read[i].sel < 256u) continue;
+                const uint32_t half = read[i].sel * 2u + read[i].chan / 2u;
+                uint32_t port = 0;
+                while (port < constants && constant[port] != half) ++port;
+                if (port == 2) return false;
+                if (port == constants) constant[constants++] = half;
+            }
+            ++count;
+        }
+        uint8_t ports[3][4];
+        memset(ports, 0xFF, sizeof(ports));
+        if (!is_transcendental(body[at]) && !assign_bank_swizzles(&body[at], count, 0, ports))
+            return false;
+        at += count + literals;
+        if (at > slots) return false;
+    }
+    return true;
+}
+
 // Program assembler
 
 static uint32_t align_up(uint32_t v, uint32_t a) { return (v + (a - 1)) & ~(a - 1); }
@@ -181,10 +266,13 @@ static uint32_t append_body(R700Program *p, const void *body, uint32_t bytes,
 uint32_t r700_prog_alu_body(R700Program *p, const R700Inst64 *body, uint32_t slots)
 {
     uint8_t words[R700_PROG_MAX_CLAUSE * 8];
-    if (slots * 8u > sizeof(words)) { p->overflow = true; return UINT32_MAX; }
+    R700Inst64 scheduled[R700_PROG_MAX_CLAUSE];
+    if (slots > R700_PROG_MAX_CLAUSE) { p->overflow = true; return UINT32_MAX; }
+    memcpy(scheduled, body, slots * sizeof(*body));
+    if (!r700_alu_schedule(scheduled, slots)) { p->overflow = true; return UINT32_MAX; }
     for (uint32_t i = 0; i < slots; ++i) {
-        put32(words + i * 8, body[i].w0);
-        put32(words + i * 8 + 4, body[i].w1);
+        put32(words + i * 8, scheduled[i].w0);
+        put32(words + i * 8 + 4, scheduled[i].w1);
     }
     uint32_t off = append_body(p, words, slots * 8u, 16u);
     return off == UINT32_MAX ? UINT32_MAX : off / 8u;
@@ -319,6 +407,17 @@ bool r700_emit_selftest(void)
                                        true, R700_CF_EXPORT_DONE));
     size_t size = r700_prog_finalize(&prog);
     if (size == 0) return false;
+
+    R700Inst64 group[4];
+    for (uint32_t c = 0; c < 4; ++c)
+        group[c] = r700_alu_op2(R700_OP2_ADD, 9, c, 1u + c, R700_CHAN_X, false,
+                                R700_ALU_SRC_0, 0, false, false, true, c >= 2);
+    if (!r700_alu_schedule(group, 3)) return false;
+    group[2].w0 &= 0x7FFFFFFFu;
+    if (r700_alu_schedule(group, 4)) return false;   // four do not fit in three cycles
+    group[1] = group[0];
+    group[1].w0 |= 0x80000000u;
+    if (r700_alu_schedule(group, 2)) return false;   // both write X
 
     uint32_t cf0_addr = (buf[0] | (buf[1] << 8) | (buf[2] << 16)) & 0x00FFFFFFu;
     if (cf0_addr != 0x40 / 8) return false;
