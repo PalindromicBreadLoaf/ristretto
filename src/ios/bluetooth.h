@@ -14,7 +14,9 @@ const IosDevice *bluetooth_device(void);
 // Drop all Bluetooth states..
 void bluetooth_reset(void);
 
-// Deliver a queued HCI event.
+void bluetooth_set_remote_address(const uint8_t bd[6]);
+
+// Advance the emulated remote and deliver a queued event or data packet.
 void bluetooth_update(void);
 
 #endif  // RISTRETTO_IOS_BLUETOOTH_H
