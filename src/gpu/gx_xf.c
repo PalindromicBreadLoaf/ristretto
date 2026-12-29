@@ -141,6 +141,13 @@ void gx_xf_apply_xf(XfConfig *cfg, uint16_t address, uint8_t count, const uint8_
     }
 }
 
+void gx_xf_post_matrix(const XfConfig *cfg, uint32_t index, float out[12]) {
+    for (uint32_t r = 0; r < 3; ++r)
+        memcpy(out + r * 4, &cfg->post_matrices[((index + r) & 63u) * 4u], 4 * sizeof *out);
+}
+
+#define NEAR_MARGIN 0x1p-22f
+
 void gx_xf_projection_matrix(const XfConfig *cfg, float out[16]) {
     const float *p = cfg->projection;
     memset(out, 0, sizeof(float) * 16);
@@ -193,6 +200,9 @@ void gx_xf_build_vs_cfile(const XfConfig *cfg, uint32_t mtx_index, float out[16]
 void gx_xf_build_projection_cfile(const XfConfig *cfg, float out[16]) {
     float proj[16];
     gx_xf_projection_matrix(cfg, proj);
+    // GX clips z to -w..0 and GX2 to -w..w. z' = 2z + w.
+    for (int c = 0; c < 4; ++c)
+        proj[8 + c] = 2.0f * (1.0f - NEAR_MARGIN) * proj[8 + c] + proj[12 + c];
     for (int i = 0; i < 4; ++i)
         for (int c = 0; c < 4; ++c)
             out[i * 4 + c] = proj[c * 4 + i];
@@ -495,11 +505,10 @@ void gx_xf_generate_texcoord(const XfConfig *cfg, uint32_t tc, const float raw_p
         const XfPostMtxInfo *post = &cfg->postmtx[tc];
         float temp[3] = {out[0], out[1], out[2]};
         if (post->normalize) vec3_normalize(temp);
-        const uint32_t post_base = (uint32_t)(post->index & 0x3Fu) * 4u;
-        if (post_base + 12u <= 256u) {
-            const float post_coord[4] = {temp[0], temp[1], temp[2], 1.0f};
-            tex_matrix_mul(&cfg->post_matrices[post_base], post_coord, true, out);
-        }
+        const float post_coord[4] = {temp[0], temp[1], temp[2], 1.0f};
+        float matrix[12];
+        gx_xf_post_matrix(cfg, post->index, matrix);
+        tex_matrix_mul(matrix, post_coord, true, out);
     }
 
     if (out[2] == 0.0f) {
@@ -723,6 +732,16 @@ int gx_xf_selftest(void) {
             float diff = got - want[c];
             if (diff < -1e-4f || diff > 1e-4f) return 0;
         }
+
+        gx_xf_build_projection_cfile(&t, cfile);
+        const float a = proj[10], b = proj[11];
+        const float near_z = cfile[2 * 4 + 2] * ((-1.0f - b) / a) + cfile[3 * 4 + 2];
+        const float far_z = cfile[2 * 4 + 2] * (-b / a) + cfile[3 * 4 + 2];
+        if (near_z < -1.001f || near_z > -0.999f || far_z < 0.999f || far_z > 1.001f) return 0;
+        t.projection[4] = -0.000499750138f;
+        t.projection[5] = -0.5f;
+        gx_xf_build_projection_cfile(&t, cfile);
+        if (cfile[2 * 4 + 2] * 1000.5f + cfile[3 * 4 + 2] < -1.0f) return 0;
     }
 
     // Regular matrix texgen cfile.

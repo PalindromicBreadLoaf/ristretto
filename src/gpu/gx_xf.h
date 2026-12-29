@@ -129,6 +129,9 @@ void gx_xf_reset(XfConfig *cfg);
 // Fold one XF register load into the config.
 void gx_xf_apply_xf(XfConfig *cfg, uint16_t address, uint8_t count, const uint8_t *data);
 
+// Three rows of post matrix memory from row `index`.
+void gx_xf_post_matrix(const XfConfig *cfg, uint32_t index, float out[12]);
+
 // Build the 4x4 clip-space projection matrix from the raw coefficients.
 void gx_xf_projection_matrix(const XfConfig *cfg, float out[16]);
 
