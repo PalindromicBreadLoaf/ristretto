@@ -28,15 +28,6 @@ typedef struct {
 } GXSubmitStats;
 
 typedef struct {
-    uint32_t pending_bytes;
-    uint32_t command_bytes;
-    uint32_t vertex_size;
-    uint16_t vertex_count;
-    uint8_t opcode;
-    uint8_t vat;
-} GXSubmitPendingInfo;
-
-typedef struct {
     GXDrawPipeline draw;
     uint8_t       *pending;
     size_t         pending_len;
@@ -58,11 +49,7 @@ void gx_submit_begin_frame(GXSubmitter *submitter);
 
 bool gx_submit_push(GXSubmitter *submitter, const uint8_t *bytes, size_t len);
 
-// Adapter for wii_mmio_set_wgp_sink()
-void gx_submit_wgp_sink(void *user, const uint8_t *bytes, uint32_t len);
-
 GXSubmitStats gx_submit_stats(const GXSubmitter *submitter);
-GXSubmitPendingInfo gx_submit_pending_info(const GXSubmitter *submitter);
 
 bool gx_submit_selftest(void);
 

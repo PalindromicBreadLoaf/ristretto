@@ -67,40 +67,48 @@ void gx_submit_begin_frame(GXSubmitter *submitter) {
 bool gx_submit_push(GXSubmitter *submitter, const uint8_t *bytes, size_t len) {
     if (!submitter || !bytes || len == 0 || submitter->failed)
         return false;
+    submitter->bytes_received += len;
+    submitter->submissions++;
+    for (size_t step = 64; submitter->pending_len && len; step *= 2u) {
+        const size_t before = submitter->pending_len;
+        const size_t part = step < len ? step : len;
+        if (!reserve_pending(submitter, part)) {
+            submitter->rejected_bytes += (uint32_t)len;
+            submitter->failed = true;
+            return false;
+        }
+        memcpy(submitter->pending + before, bytes, part);
+        const size_t consumed = gx_draw_submit(&submitter->draw, submitter->pending, before + part);
+        submitter->bytes_decoded += consumed;
+        size_t used = part;
+        if (consumed) {
+            if (consumed < before || consumed > before + part) {
+                submitter->failed = true;
+                return false;
+            }
+            used = consumed - before;
+            submitter->pending_len = 0;
+        } else {
+            submitter->pending_len = before + part;
+        }
+        bytes += used;
+        len -= used;
+    }
+    if (len == 0) return true;
+
+    const size_t consumed = gx_draw_submit(&submitter->draw, bytes, len);
+    submitter->bytes_decoded += consumed;
+    bytes += consumed;
+    len -= consumed;
+    if (len == 0) return true;
     if (!reserve_pending(submitter, len)) {
         submitter->rejected_bytes += (uint32_t)len;
         submitter->failed = true;
         return false;
     }
-
-    memcpy(submitter->pending + submitter->pending_len, bytes, len);
-    submitter->pending_len += len;
-    submitter->bytes_received += len;
-    submitter->submissions++;
-
-    size_t consumed = gx_draw_submit(&submitter->draw, submitter->pending,
-                                     submitter->pending_len);
-    if (consumed > submitter->pending_len) {
-        submitter->failed = true;
-        return false;
-    }
-    if (consumed) {
-        const size_t remaining = submitter->pending_len - consumed;
-        if (remaining)
-            memmove(submitter->pending, submitter->pending + consumed, remaining);
-        submitter->pending_len = remaining;
-        submitter->bytes_decoded += consumed;
-    }
-    if (submitter->draw.record_failed) {
-        submitter->rejected_bytes += (uint32_t)len;
-        submitter->failed = true;
-        return false;
-    }
+    memcpy(submitter->pending, bytes, len);
+    submitter->pending_len = len;
     return true;
-}
-
-void gx_submit_wgp_sink(void *user, const uint8_t *bytes, uint32_t len) {
-    (void)gx_submit_push(user, bytes, len);
 }
 
 GXSubmitStats gx_submit_stats(const GXSubmitter *submitter) {
@@ -116,36 +124,6 @@ GXSubmitStats gx_submit_stats(const GXSubmitter *submitter) {
     stats.vertices = submitter->draw.verts;
     stats.failed = submitter->failed;
     return stats;
-}
-
-GXSubmitPendingInfo gx_submit_pending_info(const GXSubmitter *submitter) {
-    GXSubmitPendingInfo info = {0};
-    if (!submitter || submitter->pending_len == 0)
-        return info;
-
-    info.pending_bytes = (uint32_t)submitter->pending_len;
-    info.opcode = submitter->pending[0];
-    if (info.opcode >= GX_OPCODE_PRIM_START && info.opcode <= GX_OPCODE_PRIM_END) {
-        info.vat = info.opcode & 7u;
-        info.vertex_size = gx_fifo_vertex_size(&submitter->draw.fifo, info.vat);
-        if (submitter->pending_len >= 3u) {
-            info.vertex_count = (uint16_t)((submitter->pending[1] << 8) |
-                                           submitter->pending[2]);
-            info.command_bytes = 3u + (uint32_t)info.vertex_count * info.vertex_size;
-        }
-    } else if (info.opcode == GX_OPCODE_LOAD_CP_REG) {
-        info.command_bytes = 6u;
-    } else if (info.opcode == GX_OPCODE_LOAD_BP_REG) {
-        info.command_bytes = 5u;
-    } else if (info.opcode == GX_OPCODE_LOAD_XF_REG && submitter->pending_len >= 5u) {
-        info.command_bytes = 5u + ((((uint32_t)submitter->pending[1] << 8) |
-                                    submitter->pending[2]) & 0xFu) * 4u + 4u;
-    } else if (info.opcode == GX_OPCODE_CALL_DL) {
-        info.command_bytes = 9u;
-    } else {
-        info.command_bytes = 1u;
-    }
-    return info;
 }
 
 static void put_be32(uint8_t *out, size_t *offset, uint32_t value) {
