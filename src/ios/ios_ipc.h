@@ -33,6 +33,7 @@ enum {
 
 // Sentinel dispatch result
 #define IOS_IPC_ASYNC ((int32_t)0x7FFFFFFE)
+#define IOS_IPC_RESTART ((int32_t)0x7FFFFFFD)
 
 // IOS return codes
 enum {
@@ -43,6 +44,16 @@ enum {
     IOS_IPC_EMAX    = -5,
     IOS_IPC_ENOENT  = -6,
     IOS_IPC_ENOMEM  = -22,
+
+    ISFS_EINVAL    = -101,
+    ISFS_EACCES    = -102,
+    ISFS_ECORRUPT  = -103,
+    ISFS_EEXIST    = -105,
+    ISFS_ENOENT    = -106,
+    ISFS_EMFILE    = -107,
+    ISFS_ENOSPC    = -108,
+    ISFS_EIO       = -114,
+    ISFS_ENOTEMPTY = -115,
 };
 
 // An ioctlv argument vector
@@ -74,11 +85,19 @@ void ios_ipc_shutdown(void);
 // Attach a disc image for /dev/di to loop its reads back over.
 void ios_ipc_mount_disc(Disc *disc);
 
+int32_t ios_ipc_read_nand(const char *path, void *dst, uint32_t length);
+
+// Verify the mounted title has a data directory on NAND.
+void ios_ipc_prepare_title_data(void);
+
 // Mount SLCCMPT read-only and retain it as the preferred FS/ES data backing.
 void ios_ipc_vwii_nand_spike(void);
 
 bool ios_ipc_vwii_nand_available(void);
 bool ios_ipc_vwii_nand_selftest(void);
+
+uint32_t ios_ipc_vwii_nand_head(const char *path, uint8_t *out, uint32_t size);
+uint8_t *ios_ipc_vwii_nand_load(const char *path, uint32_t limit, uint32_t *size);
 
 // Service one guest-resident IPC command block at effective address `cmd_block_ea`.
 int32_t ios_ipc_dispatch(uint32_t cmd_block_ea);
