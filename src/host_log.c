@@ -23,6 +23,7 @@
 #define POLL_MS    5u
 #define UDP_PORT   4405u
 #define COMMIT_MS  1000u
+#define KEEP_OLD   4u
 
 static struct {
     OSMutex  lock;
@@ -114,6 +115,24 @@ static int writer(int argc, void *argv) {
     }
 }
 
+static void old_name(char *out, size_t size, const char *path, uint32_t age) {
+    const char *dot = strrchr(path, '.');
+    const int stem = dot ? (int)(dot - path) : (int)strlen(path);
+    if (age) snprintf(out, size, "%.*s-%u%s", stem, path, (unsigned)age, dot ? dot : "");
+    else snprintf(out, size, "%s", path);
+}
+
+static void rotate(const char *path) {
+    char from[256], to[256];
+    old_name(to, sizeof to, path, KEEP_OLD);
+    remove(to);
+    for (uint32_t age = KEEP_OLD; age--;) {
+        old_name(from, sizeof from, path, age);
+        old_name(to, sizeof to, path, age + 1u);
+        rename(from, to);
+    }
+}
+
 bool host_log_start(const char *path) {
     OSInitMutex(&s_log.lock);
     s_log.stop = false;
@@ -122,6 +141,7 @@ bool host_log_start(const char *path) {
     const int on = 1;
     if (s_log.socket >= 0) setsockopt(s_log.socket, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
 #endif
+    if (path) rotate(path);
     s_log.file = path ? fopen(path, "w") : NULL;
     if (!OSCreateThread(&s_thread, writer, 0, NULL, s_stack + sizeof s_stack, sizeof s_stack, PRIORITY,
                         (OSThreadAttributes)(1u << CORE)))

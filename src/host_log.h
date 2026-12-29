@@ -6,7 +6,7 @@
 
 #include <stdbool.h>
 
-// Log things to both sd and over the network
+// Log things to the sd (and over the network for debug builds).
 
 bool host_log_start(const char *path);
 void host_log_stop(void);
