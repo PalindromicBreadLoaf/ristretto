@@ -85,6 +85,7 @@ void gx_fifo_state_reset(GXFifoState *state) {
 void gx_fifo_apply_cp(GXFifoState *state, uint8_t sub_command, uint32_t value) {
     const uint8_t group = sub_command & GX_CP_COMMAND_MASK;
     const uint8_t idx = sub_command & GX_CP_INDEX_MASK;
+    if (group >= GX_CP_VCD_LO && group <= GX_CP_VAT_C) state->size_known = 0;
     switch (group) {
     case GX_CP_VCD_LO: state->desc_lo = value; break;
     case GX_CP_VCD_HI: state->desc_hi = value; break;
@@ -177,6 +178,10 @@ static size_t run_impl(GXFifoState *state, const uint8_t *data, size_t avail,
             const uint32_t addr = rd_be32(&d[1]) & ~31u;
             const uint32_t size = rd_be32(&d[5]) & ~31u;
             if (sink && sink->on_display_list) sink->on_display_list(user, addr, size);
+            if (sink && sink->draw_list && sink->draw_list(user, addr, size)) {
+                pos += 9;
+                continue;
+            }
             if (sink && sink->resolve_dl && depth < GX_DL_MAX_DEPTH) {
                 const uint8_t *dl = sink->resolve_dl(user, addr, size);
                 if (dl) run_impl(state, dl, size, sink, user, depth + 1);
@@ -198,7 +203,11 @@ static size_t run_impl(GXFifoState *state, const uint8_t *data, size_t avail,
                 const GXPrimitive prim = (GXPrimitive)((op & 0x78) >> 3);
                 const uint8_t vat = op & 0x07;
                 const uint16_t num_vertices = rd_be16(&d[1]);
-                const uint32_t vertex_size = gx_fifo_vertex_size(state, vat);
+                if (!(state->size_known >> vat & 1u)) {
+                    state->vertex_size[vat] = (uint16_t)gx_fifo_vertex_size(state, vat);
+                    state->size_known |= (uint8_t)(1u << vat);
+                }
+                const uint32_t vertex_size = state->vertex_size[vat];
                 const size_t total = 3 + (size_t)num_vertices * vertex_size;
                 if (rem < total) return pos;
                 if (sink && sink->on_primitive)

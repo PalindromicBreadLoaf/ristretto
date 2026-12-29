@@ -6,6 +6,7 @@
 #ifndef RISTRETTO_GPU_GX_FIFO_H
 #define RISTRETTO_GPU_GX_FIFO_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -64,6 +65,8 @@ typedef struct {
         uint32_t g1;
         uint32_t g2;
     } vat[8];
+    uint8_t  size_known;
+    uint16_t vertex_size[8];
 } GXFifoState;
 
 // Handlers for each decoded command.
@@ -77,6 +80,7 @@ typedef struct {
                          uint32_t vertex_size, uint16_t num_vertices, const uint8_t *vertex_data);
     void (*on_display_list)(void *user, uint32_t addr, uint32_t size);
     void (*on_unknown)(void *user, uint8_t opcode);
+    bool (*draw_list)(void *user, uint32_t addr, uint32_t size);
     const uint8_t *(*resolve_dl)(void *user, uint32_t addr, uint32_t size);
 } GXFifoSink;
 
