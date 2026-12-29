@@ -10,10 +10,10 @@
 
 #include <gx2/context.h>
 #include <gx2/surface.h>
-#include <gx2r/buffer.h>
 
 #include "gpu/gx2_bind.h"
 #include "gpu/gx_state.h"
+#include "gpu/gx_texture.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,30 +24,47 @@ enum {
     GX_EFB_HEIGHT = 528,
 };
 
+// Host pixels per EFB pixel each way while a title runs.
+#ifndef GX_EFB_SCALE
+#define GX_EFB_SCALE 1
+#endif
+
 typedef struct {
     GX2ContextState *context;
     GX2ColorBuffer color;
     GX2DepthBuffer depth;
+    GX2Texture color_view;
+    GX2Texture depth_view;
+    GX2Sampler point;
+    GX2Sampler linear;
     Gx2BoundShader clear_shader;
-    GX2RBuffer clear_position;
-    GX2RBuffer clear_color;
-    GX2Surface stage;
-    bool stage_ready;
+    Gx2BoundShader copy_shader;
+    Gx2BoundShader depth_shader;
+    Gx2BoundShader luma_shader;
+    float luma_cfile[GX_TEV_PS_CFILE_COUNT][4];
     bool ready;
 } GXEfb;
+
+void gx_efb_set_scale(uint32_t scale);
+uint32_t gx_efb_scale(void);
 
 bool gx_efb_init(GXEfb *efb);
 void gx_efb_shutdown(GXEfb *efb);
 
+void gx_efb_release_targets(GXEfb *efb);
+bool gx_efb_create_targets(GXEfb *efb);
+
 bool gx_efb_bind(GXEfb *efb);
 void gx_efb_apply_viewport(const GXViewportState *viewport);
 void gx_efb_apply_scissor(const GXScissorState *scissor);
+void gx_efb_apply_line_width(uint32_t lpsize);
 void gx_efb_apply_color_mask(bool color_enable, bool alpha_enable);
 bool gx_efb_clear(GXEfb *efb, const GXClearState *clear);
 
-// Resolve the tiled colour buffer into a linear RGBA8 surface and return a
-// CPU-readable pointer to its pixels.
-const uint8_t *gx_efb_resolve_color(GXEfb *efb, uint32_t *pitch);
+bool gx_efb_copy(GXEfb *efb, const GXCopyState *copy, bool has_alpha, GXTextureCopy *out);
+
+void gx_efb_patch(GXEfb *efb, const GXTextureCopy *copy, const GX2Texture *texture, uint32_t x,
+                  uint32_t y);
 
 #ifdef __cplusplus
 }

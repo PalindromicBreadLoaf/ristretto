@@ -3,13 +3,16 @@
 
 #include "gpu/gx_texture.h"
 
-#include <gx2/event.h>
 #include <gx2/mem.h>
 #include <gx2/utils.h>
-#include <gx2r/surface.h>
 
+#include <malloc.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
+
+#include "gpu/gx_stream.h"
+#include "mem/wii_dirty.h"
 
 // Multi-byte fields inside encoded texture data are read explicitly rather than
 // through a u16 cast so the decode is identical on any host endianness.
@@ -23,8 +26,27 @@ static inline uint8_t conv4to8(uint8_t v) { return (uint8_t)((v << 4) | v); }
 static inline uint8_t conv5to8(uint8_t v) { return (uint8_t)((v << 3) | (v >> 2)); }
 static inline uint8_t conv6to8(uint8_t v) { return (uint8_t)((v << 2) | (v >> 4)); }
 
+static inline uint32_t be32(uint32_t v) {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return v;
+#else
+    return __builtin_bswap32(v);
+#endif
+}
+
+static inline uint32_t rd_be32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof v);
+    return be32(v);
+}
+
+static inline void wr_be32(uint8_t *p, uint32_t v) {
+    v = be32(v);
+    memcpy(p, &v, sizeof v);
+}
+
 static inline void put(uint8_t *px, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    px[0] = r; px[1] = g; px[2] = b; px[3] = a;
+    wr_be32(px, (uint32_t)r << 24 | (uint32_t)g << 16 | (uint32_t)b << 8 | a);
 }
 
 static inline void decode_ia8(uint8_t *px, uint16_t val) {
@@ -106,7 +128,6 @@ int gx_texture_block_height(GXTextureFormat fmt) {
     }
 }
 
-// Texel size in nibbles.
 static int texel_nibbles(GXTextureFormat fmt) {
     switch (fmt) {
     case GX_TF_I4: case GX_TF_C4: case GX_TF_CMPR:          return 1;
@@ -134,8 +155,27 @@ int gx_texture_palette_size(GXTextureFormat fmt) {
     }
 }
 
-int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
-                      GXTextureFormat fmt, const uint8_t *tlut, GXTlutFormat tlutfmt) {
+// There's no reason to read a cache line about to be deleted.
+static inline void claim_line(uint8_t *line) {
+#ifdef __PPC__
+    __asm__ volatile("dcbz 0,%0" : : "r"(line) : "memory");
+#else
+    (void)line;
+#endif
+}
+
+static inline void decode_rgba8_tile(uint8_t *dst, int stride, const uint8_t *src) {
+    for (int row = 0; row < 4; ++row, dst += stride)
+        for (int pair = 0; pair < 2; ++pair) {
+            const uint32_t ar = rd_be32(src + row * 8 + pair * 4);
+            const uint32_t gb = rd_be32(src + 32 + row * 8 + pair * 4);
+            wr_be32(dst + pair * 8, (ar << 8 & 0xFF000000u) | (gb >> 8 & 0xFFFF00u) | ar >> 24);
+            wr_be32(dst + pair * 8 + 4, ar << 24 | (gb & 0xFFFFu) << 8 | (ar >> 8 & 0xFFu));
+        }
+}
+
+static int decode_to(uint8_t *dst, int pitch, const uint8_t *src, int width, int height,
+                     GXTextureFormat fmt, const uint8_t *tlut, GXTlutFormat tlutfmt) {
     const int ws4 = (width + 3) / 4;
     const int ws8 = (width + 7) / 8;
 
@@ -146,7 +186,7 @@ int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
                 for (int iy = 0; iy < 8; iy++, src += 4)
                     for (int ix = 0; ix < 4; ix++) {
                         uint8_t i1 = conv4to8(src[ix] >> 4), i2 = conv4to8(src[ix] & 0xF);
-                        uint8_t *row = dst + ((y + iy) * width + x + ix * 2) * 4;
+                        uint8_t *row = dst + ((y + iy) * pitch + x + ix * 2) * 4;
                         put(row, i1, i1, i1, i1);
                         put(row + 4, i2, i2, i2, i2);
                     }
@@ -157,7 +197,7 @@ int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
                 for (int iy = 0; iy < 4; iy++, src += 8)
                     for (int ix = 0; ix < 8; ix++) {
                         uint8_t v = src[ix];
-                        put(dst + ((y + iy) * width + x + ix) * 4, v, v, v, v);
+                        put(dst + ((y + iy) * pitch + x + ix) * 4, v, v, v, v);
                     }
         return 1;
     case GX_TF_IA4:
@@ -165,7 +205,7 @@ int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
             for (int x = 0, ys = (y / 4) * ws8; x < width; x += 8, ys++)
                 for (int iy = 0, xs = 4 * ys; iy < 4; iy++, xs++) {
                     const uint8_t *s = src + 8 * xs;
-                    uint8_t *d = dst + ((y + iy) * width + x) * 4;
+                    uint8_t *d = dst + ((y + iy) * pitch + x) * 4;
                     for (int ix = 0; ix < 8; ix++) {
                         uint8_t a = conv4to8(s[ix] >> 4), l = conv4to8(s[ix] & 0xF);
                         put(d + ix * 4, l, l, l, a);
@@ -177,39 +217,44 @@ int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
             for (int x = 0; x < width; x += 4)
                 for (int iy = 0; iy < 4; iy++, src += 8)
                     for (int ix = 0; ix < 4; ix++)
-                        decode_ia8(dst + ((y + iy) * width + x + ix) * 4, rd_le16(src + ix * 2));
+                        decode_ia8(dst + ((y + iy) * pitch + x + ix) * 4, rd_le16(src + ix * 2));
         return 1;
     case GX_TF_RGB565:
         for (int y = 0; y < height; y += 4)
             for (int x = 0; x < width; x += 4)
                 for (int iy = 0; iy < 4; iy++, src += 8)
                     for (int ix = 0; ix < 4; ix++)
-                        decode_rgb565(dst + ((y + iy) * width + x + ix) * 4, rd_be16(src + ix * 2));
+                        decode_rgb565(dst + ((y + iy) * pitch + x + ix) * 4, rd_be16(src + ix * 2));
         return 1;
     case GX_TF_RGB5A3:
         for (int y = 0; y < height; y += 4)
             for (int x = 0; x < width; x += 4)
                 for (int iy = 0; iy < 4; iy++, src += 8)
                     for (int ix = 0; ix < 4; ix++)
-                        decode_rgb5a3(dst + ((y + iy) * width + x + ix) * 4, rd_be16(src + ix * 2));
+                        decode_rgb5a3(dst + ((y + iy) * pitch + x + ix) * 4, rd_be16(src + ix * 2));
         return 1;
     case GX_TF_RGBA8:
-        // 4x4 tile of 64 bytes. 32 bytes of A/R pairs and 32 bytes of G/B pairs.
-        for (int y = 0; y < height; y += 4)
-            for (int x = 0; x < width; x += 4, src += 64)
-                for (int iy = 0; iy < 4; iy++)
-                    for (int ix = 0; ix < 4; ix++) {
-                        const uint8_t *ar = src + 8 * iy + ix * 2;
-                        const uint8_t *gb = src + 32 + 8 * iy + ix * 2;
-                        put(dst + ((y + iy) * width + x + ix) * 4, ar[1], gb[0], gb[1], ar[0]);
-                    }
+        for (int y = 0; y < height; y += 4) {
+            uint8_t *row = dst + y * pitch * 4;
+            const bool lines = (((uintptr_t)row | (uintptr_t)(pitch * 4)) & 31u) == 0;
+            int x = 0;
+            for (; lines && x + 8 <= width; x += 8, src += 128) {
+                for (int line = 0; line < 4; ++line) {
+                    __builtin_prefetch(src + 256 + line * 32);
+                    claim_line(row + line * pitch * 4 + x * 4);
+                }
+                decode_rgba8_tile(row + x * 4, pitch * 4, src);
+                decode_rgba8_tile(row + x * 4 + 16, pitch * 4, src + 64);
+            }
+            for (; x < width; x += 4, src += 64) decode_rgba8_tile(row + x * 4, pitch * 4, src);
+        }
         return 1;
     case GX_TF_C4:
         for (int y = 0; y < height; y += 8)
             for (int x = 0, ys = (y / 8) * ws8; x < width; x += 8, ys++)
                 for (int iy = 0, xs = 8 * ys; iy < 8; iy++, xs++) {
                     const uint8_t *s = src + 4 * xs;
-                    uint8_t *d = dst + ((y + iy) * width + x) * 4;
+                    uint8_t *d = dst + ((y + iy) * pitch + x) * 4;
                     for (int ix = 0; ix < 4; ix++) {
                         decode_paletted(d + (ix * 2) * 4, s[ix] >> 4, tlut, tlutfmt);
                         decode_paletted(d + (ix * 2 + 1) * 4, s[ix] & 0xF, tlut, tlutfmt);
@@ -221,7 +266,7 @@ int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
             for (int x = 0, ys = (y / 4) * ws8; x < width; x += 8, ys++)
                 for (int iy = 0, xs = 4 * ys; iy < 4; iy++, xs++) {
                     const uint8_t *s = src + 8 * xs;
-                    uint8_t *d = dst + ((y + iy) * width + x) * 4;
+                    uint8_t *d = dst + ((y + iy) * pitch + x) * 4;
                     for (int ix = 0; ix < 8; ix++)
                         decode_paletted(d + ix * 4, s[ix], tlut, tlutfmt);
                 }
@@ -231,7 +276,7 @@ int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
             for (int x = 0, ys = (y / 4) * ws4; x < width; x += 4, ys++)
                 for (int iy = 0, xs = 4 * ys; iy < 4; iy++, xs++) {
                     const uint8_t *s = src + 8 * xs;
-                    uint8_t *d = dst + ((y + iy) * width + x) * 4;
+                    uint8_t *d = dst + ((y + iy) * pitch + x) * 4;
                     for (int ix = 0; ix < 4; ix++)
                         decode_paletted(d + ix * 4, rd_be16(s + ix * 2) & 0x3FFF, tlut, tlutfmt);
                 }
@@ -239,16 +284,21 @@ int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
     case GX_TF_CMPR:
         for (int y = 0; y < height; y += 8)
             for (int x = 0; x < width; x += 8) {
-                decode_dxt_block(dst, width, x,     y,     src);      // 32 bytes = 4 blocks
-                decode_dxt_block(dst, width, x + 4, y,     src + 8);
-                decode_dxt_block(dst, width, x,     y + 4, src + 16);
-                decode_dxt_block(dst, width, x + 4, y + 4, src + 24);
+                decode_dxt_block(dst, pitch, x,     y,     src);
+                decode_dxt_block(dst, pitch, x + 4, y,     src + 8);
+                decode_dxt_block(dst, pitch, x,     y + 4, src + 16);
+                decode_dxt_block(dst, pitch, x + 4, y + 4, src + 24);
                 src += 32;
             }
         return 1;
     default:
         return 0;
     }
+}
+
+int gx_texture_decode(uint8_t *dst, const uint8_t *src, int width, int height,
+                      GXTextureFormat fmt, const uint8_t *tlut, GXTlutFormat tlutfmt) {
+    return decode_to(dst, width, src, width, height, fmt, tlut, tlutfmt);
 }
 
 // EFB-copy encode
@@ -490,12 +540,16 @@ static bool texture_desc_from_unit(const GXTextureUnit *unit, GXTextureDesc *out
 }
 
 static uint64_t hash_bytes(const uint8_t *data, uint32_t size) {
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (uint32_t i = 0; i < size; ++i) {
-        hash ^= data[i];
-        hash *= UINT64_C(1099511628211);
+    uint32_t a = 0x9E3779B9u ^ size, b = 0x85EBCA6Bu;
+    uint32_t i = 0;
+    for (; i + 16u <= size; i += 16u) {
+        uint32_t w[4];
+        memcpy(w, data + i, sizeof w);
+        a = (((a ^ w[0]) << 5 | (a ^ w[0]) >> 27) + w[1]) * 0x9E3779B1u;
+        b = (((b ^ w[2]) << 7 | (b ^ w[2]) >> 25) + w[3]) * 0xC2B2AE3Du;
     }
-    return hash;
+    for (; i < size; ++i) a = (a ^ data[i]) * 0x01000193u;
+    return (uint64_t)(a ^ b >> 15) << 32 | (b ^ a >> 13);
 }
 
 static uint32_t canonical_guest_ea(uint32_t ea) {
@@ -510,73 +564,84 @@ static bool ranges_overlap(uint32_t ea_a, uint32_t size_a, uint32_t ea_b, uint32
     return begin_a < end_b && begin_b < end_a;
 }
 
-static bool entry_matches(const GXTextureCacheEntry *entry, const GXTextureUnit *unit,
-                          const GXTextureDesc *desc) {
-    return entry->source_ea == desc->source_ea && entry->source_size == desc->source_size &&
-           entry->tlut_offset == desc->tlut_offset && entry->tlut_size == desc->tlut_size &&
-           entry->levels == desc->levels &&
-           entry->image0 == unit->image0 && entry->image1 == unit->image1 &&
-           entry->image2 == unit->image2 && entry->image3 == unit->image3 &&
-           entry->tlut == unit->tlut;
+static uint32_t bucket_for(uint32_t source_ea, uint32_t image0) {
+    const uint32_t h = ((source_ea >> 5) ^ image0 * 0x9E3779B1u) * 0x85EBCA6Bu;
+    return (h >> 16) % GX_TEXTURE_CACHE_CAP;
 }
 
-static void destroy_entry(GXTextureCacheEntry *entry, bool wait_for_gpu) {
-    if (entry->allocated) {
-        if (wait_for_gpu) GX2DrawDone();
-        GX2RDestroySurfaceEx(&entry->texture.surface, GX2R_RESOURCE_BIND_NONE);
-    }
+static bool entry_matches(const GXTextureCacheEntry *entry, uint32_t image0, uint32_t tlut_format,
+                          const GXTextureDesc *desc, uint64_t tlut_hash) {
+    return entry->valid && entry->source_ea == desc->source_ea && entry->image0 == image0 &&
+           entry->levels == desc->levels && entry->tlut_size == desc->tlut_size &&
+           (!desc->tlut_size ||
+            (entry->tlut_format == tlut_format && entry->tlut_hash == tlut_hash));
+}
+
+static void unlink_entry(GXTextureCache *cache, GXTextureCacheEntry *entry) {
+    const uint16_t id = (uint16_t)(entry - cache->entry + 1);
+    uint16_t *link = &cache->bucket[bucket_for(entry->source_ea, entry->image0)];
+    while (*link && *link != id) link = &cache->entry[*link - 1u].next;
+    if (*link) *link = entry->next;
+}
+
+static void drop_entry(GXTextureCache *cache, GXTextureCacheEntry *entry) {
+    if (!entry->valid) return;
+    unlink_entry(cache, entry);
+    gx_stream_retire(entry->texture.surface.image);
+    cache->bytes -= entry->bytes;
     memset(entry, 0, sizeof(*entry));
+    cache->unit_dirty = 0xFF;
 }
 
-static void invalidate_tlut_range(GXTextureCache *cache, uint32_t offset, uint32_t size) {
-    for (uint32_t i = 0; i < GX_TEXTURE_CACHE_CAP; ++i) {
-        GXTextureCacheEntry *entry = &cache->entry[i];
-        if (entry->tlut_size && ranges_overlap(entry->tlut_offset, entry->tlut_size, offset, size))
-            entry->stale = true;
-    }
+static bool is_bound(const GXTextureCache *cache, const GXTextureCacheEntry *entry) {
+    for (uint32_t i = 0; i < GX_TEXTURE_MAX_UNITS; ++i)
+        if (cache->bound[i] == &entry->texture) return true;
+    return false;
 }
 
-static GXTextureCacheEntry *find_entry(GXTextureCache *cache, const GXTextureUnit *unit,
-                                        const GXTextureDesc *desc) {
-    for (uint32_t i = 0; i < GX_TEXTURE_CACHE_CAP; ++i)
-        if (entry_matches(&cache->entry[i], unit, desc)) return &cache->entry[i];
-
-    GXTextureCacheEntry *oldest = &cache->entry[0];
+static GXTextureCacheEntry *oldest_entry(GXTextureCache *cache, bool allow_free) {
+    GXTextureCacheEntry *oldest = NULL;
     for (uint32_t i = 0; i < GX_TEXTURE_CACHE_CAP; ++i) {
         GXTextureCacheEntry *entry = &cache->entry[i];
-        if (!entry->allocated && !entry->valid && entry->source_size == 0) return entry;
-        if (entry->last_used < oldest->last_used) oldest = entry;
+        if (!entry->valid) {
+            if (allow_free) return entry;
+            continue;
+        }
+        if ((!oldest || entry->last_used < oldest->last_used) && !is_bound(cache, entry))
+            oldest = entry;
     }
-    destroy_entry(oldest, true);
     return oldest;
 }
 
-static bool create_surface(GXTextureCacheEntry *entry, const GXTextureDesc *desc) {
-    if (entry->allocated) destroy_entry(entry, true);
-
-    GX2Texture *texture = &entry->texture;
-    memset(texture, 0, sizeof(*texture));
-    texture->surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
-    texture->surface.width = desc->width;
-    texture->surface.height = desc->height;
-    texture->surface.depth = 1;
-    texture->surface.mipLevels = desc->levels;
-    texture->surface.format = GX_TEXTURE_GX2_FORMAT;
-    texture->surface.aa = GX2_AA_MODE1X;
-    texture->surface.use = GX2_SURFACE_USE_TEXTURE;
-    texture->surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
-    texture->viewNumMips = desc->levels;
-    texture->viewNumSlices = 1;
-    texture->compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
-
-    if (!GX2RCreateSurface(&texture->surface, GX2R_RESOURCE_BIND_TEXTURE |
-                            GX2R_RESOURCE_USAGE_CPU_WRITE | GX2R_RESOURCE_USAGE_GPU_READ)) {
-        memset(texture, 0, sizeof(*texture));
-        return false;
+static void trim_to_budget(GXTextureCache *cache, uint32_t incoming) {
+    while (cache->bytes + incoming > GX_TEXTURE_BUDGET) {
+        GXTextureCacheEntry *entry = oldest_entry(cache, false);
+        if (!entry) return;
+        drop_entry(cache, entry);
     }
+}
+
+static uint32_t allocate_texture(GXTextureCache *cache, GX2Texture *texture) {
+    GX2Surface *surface = &texture->surface;
+    surface->dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    surface->depth = 1;
+    surface->aa = GX2_AA_MODE1X;
+    texture->viewNumMips = surface->mipLevels;
+    texture->viewNumSlices = 1;
+    GX2CalcSurfaceSizeAndAlignment(surface);
+    const uint32_t mips = (surface->imageSize + surface->alignment - 1u) &
+                          ~(surface->alignment - 1u);
+    const uint32_t bytes = mips + surface->mipmapSize;
+    trim_to_budget(cache, bytes);
+    surface->image = memalign(surface->alignment, bytes);
+    if (!surface->image) {
+        gx_stream_collect(true);
+        surface->image = memalign(surface->alignment, bytes);
+        if (!surface->image) return 0;
+    }
+    surface->mipmaps = surface->mipmapSize ? (uint8_t *)surface->image + mips : NULL;
     GX2InitTextureRegs(texture);
-    entry->allocated = true;
-    return true;
+    return bytes;
 }
 
 static uint32_t surface_pitch_for_level(const GX2Surface *surface, uint32_t level,
@@ -588,60 +653,105 @@ static uint32_t surface_pitch_for_level(const GX2Surface *surface, uint32_t leve
     return pitch < 64 ? 64 : pitch;
 }
 
-static bool upload_entry(GXTextureCacheEntry *entry, const GXTextureUnit *unit,
-                         const GXTextureDesc *desc, const uint8_t *source,
-                         const uint8_t *tlut) {
-    if (!entry->allocated && !create_surface(entry, desc)) return false;
+// mipLevelOffset[0] is relative to the image with the rest to the mip chain.
+static uint8_t *surface_level(const GX2Surface *surface, uint32_t level) {
+    if (level == 0) return surface->image;
+    if (!surface->mipmaps) return NULL;
+    return (uint8_t *)surface->mipmaps + (level > 1 ? surface->mipLevelOffset[level - 1] : 0u);
+}
 
-    uint32_t source_offset = 0;
+static bool keeps_one_channel(const GXTextureDesc *desc) {
+    return desc->fmt == GX_TF_I8 && desc->levels == 1;
+}
+
+int gx_texture_untile_i8(uint8_t *dst, uint32_t pitch, const uint8_t *src, uint32_t width,
+                         uint32_t height) {
+    const bool lines = (((uintptr_t)dst | pitch) & 31u) == 0;
+    for (uint32_t y = 0; y < height; y += 4) {
+        const uint32_t rows = height - y < 4u ? height - y : 4u;
+        uint8_t *line = dst + (size_t)y * pitch;
+        for (uint32_t x = 0; x < width; x += 8, src += 32) {
+            const uint32_t part = width - x < 8u ? width - x : 8u;
+            __builtin_prefetch(src + 128);
+            if (lines && rows == 4u && !(x & 31u) && x + 32u <= width)
+                for (uint32_t row = 0; row < 4u; ++row) claim_line(line + row * pitch + x);
+            if (part == 8u && rows == 4u) {
+                memcpy(line + x, src, 8);
+                memcpy(line + pitch + x, src + 8, 8);
+                memcpy(line + 2u * pitch + x, src + 16, 8);
+                memcpy(line + 3u * pitch + x, src + 24, 8);
+                continue;
+            }
+            for (uint32_t row = 0; row < rows; ++row)
+                memcpy(line + row * pitch + x, src + row * 8u, part);
+        }
+    }
+    return 1;
+}
+
+#define STRIP_SIZE 0x8000u
+
+static bool decode_level(uint8_t *dst, uint32_t pitch, const GXTextureDesc *desc, const uint8_t *source,
+                         uint32_t offset, uint32_t width, uint32_t height, const uint8_t *tlut,
+                         GXGuestSumPass *pass) {
+    const uint32_t bw = (uint32_t)gx_texture_block_width(desc->fmt);
+    const uint32_t bh = (uint32_t)gx_texture_block_height(desc->fmt);
+    const uint32_t row_size = (uint32_t)gx_texture_encoded_size((int)width, (int)bh, desc->fmt);
+    const uint32_t full_width = (width + bw - 1u) / bw * bw;
+    const uint32_t rows = row_size < STRIP_SIZE ? STRIP_SIZE / row_size * bh : bh;
+    const bool one_channel = keeps_one_channel(desc);
+    uint8_t *spill = NULL;
+    if (!one_channel && (full_width != width || height % bh)) {
+        spill = malloc((size_t)full_width * rows * 4u);
+        if (!spill) return false;
+    }
+
+    bool ok = true;
+    for (uint32_t y = 0; ok && y < height; y += rows) {
+        const uint32_t count = height - y < rows ? height - y : rows;
+        const uint32_t full_count = (count + bh - 1u) / bh * bh;
+        const uint32_t size = full_count / bh * row_size;
+        gx_guest_sum_read(pass, source, offset + size);
+        const uint8_t *src = source + offset;
+        uint8_t *out = dst + (size_t)y * pitch * (one_channel ? 1u : 4u);
+        if (one_channel) {
+            gx_texture_untile_i8(out, pitch, src, width, count);
+        } else if (!spill) {
+            ok = decode_to(out, (int)pitch, src, (int)width, (int)count, desc->fmt, tlut, desc->tlutfmt);
+        } else {
+            ok = decode_to(spill, (int)full_width, src, (int)full_width, (int)full_count, desc->fmt,
+                           tlut, desc->tlutfmt);
+            for (uint32_t row = 0; ok && row < count; ++row)
+                memcpy(out + (size_t)row * pitch * 4u, spill + (size_t)row * full_width * 4u,
+                       (size_t)width * 4u);
+        }
+        offset += size;
+    }
+    free(spill);
+    return ok;
+}
+
+static bool upload_texture(GX2Texture *texture, const GXTextureDesc *desc, const uint8_t *source,
+                           const uint8_t *tlut, GXGuestSum *sum) {
+    GXGuestSumPass pass;
+    gx_guest_sum_begin(&pass, desc->source_size);
+    uint32_t offset = 0;
     for (uint32_t level = 0; level < desc->levels; ++level) {
         const uint32_t width = mip_dimension(desc->width, level);
         const uint32_t height = mip_dimension(desc->height, level);
-        const uint32_t expanded_width = (width + (uint32_t)gx_texture_block_width(desc->fmt) - 1u) /
-                                        (uint32_t)gx_texture_block_width(desc->fmt) *
-                                        (uint32_t)gx_texture_block_width(desc->fmt);
-        const uint32_t expanded_height = (height + (uint32_t)gx_texture_block_height(desc->fmt) - 1u) /
-                                         (uint32_t)gx_texture_block_height(desc->fmt) *
-                                         (uint32_t)gx_texture_block_height(desc->fmt);
-        const int encoded_size = gx_texture_encoded_size((int)width, (int)height, desc->fmt);
-        const size_t decoded_size = (size_t)expanded_width * expanded_height * 4u;
-        uint8_t *decoded = malloc(decoded_size);
-        if (!decoded) return false;
-
-        bool decoded_ok = gx_texture_decode(decoded, source + source_offset,
-                                            (int)expanded_width, (int)expanded_height,
-                                            desc->fmt, tlut, desc->tlutfmt) != 0;
-        uint8_t *dst = decoded_ok ? GX2RLockSurfaceEx(&entry->texture.surface, (int32_t)level,
-                                                       GX2R_RESOURCE_BIND_NONE) : NULL;
-        if (!dst) {
-            free(decoded);
+        uint8_t *dst = surface_level(&texture->surface, level);
+        const uint32_t pitch = surface_pitch_for_level(&texture->surface, level, width);
+        if (!dst || !decode_level(dst, pitch, desc, source, offset, width, height, tlut, &pass))
             return false;
-        }
-        const uint32_t pitch = surface_pitch_for_level(&entry->texture.surface, level, width);
-        for (uint32_t y = 0; y < height; ++y)
-            memcpy(dst + (size_t)y * pitch * 4u,
-                   decoded + (size_t)y * expanded_width * 4u, (size_t)width * 4u);
-        GX2RUnlockSurfaceEx(&entry->texture.surface, (int32_t)level, GX2R_RESOURCE_BIND_NONE);
-        free(decoded);
-        source_offset += (uint32_t)encoded_size;
+        offset += (uint32_t)gx_texture_encoded_size((int)width, (int)height, desc->fmt);
     }
+    gx_guest_sum_end(sum, &pass, desc->source_ea, source, desc->source_size);
 
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, entry->texture.surface.image,
-                  entry->texture.surface.imageSize);
-    if (entry->texture.surface.mipmaps && entry->texture.surface.mipmapSize)
-        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, entry->texture.surface.mipmaps,
-                      entry->texture.surface.mipmapSize);
-
-    entry->source_ea = desc->source_ea;
-    entry->source_size = desc->source_size;
-    entry->tlut_offset = desc->tlut_offset;
-    entry->tlut_size = desc->tlut_size;
-    entry->levels = desc->levels;
-    entry->image0 = unit->image0;
-    entry->image1 = unit->image1;
-    entry->image2 = unit->image2;
-    entry->image3 = unit->image3;
-    entry->tlut = unit->tlut;
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, texture->surface.image,
+                  texture->surface.imageSize);
+    if (texture->surface.mipmaps)
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, texture->surface.mipmaps,
+                      texture->surface.mipmapSize);
     return true;
 }
 
@@ -704,32 +814,36 @@ bool gx_texture_cache_init(GXTextureCache *cache, GXTextureGuestRead read_guest,
     if (!cache) return false;
     memset(cache, 0, sizeof(*cache));
     cache->tmem = calloc(1, GX_TEXTURE_TMEM_SIZE);
-    if (!cache->tmem) return false;
+    cache->entry = calloc(GX_TEXTURE_CACHE_CAP, sizeof(*cache->entry));
+    if (!cache->tmem || !cache->entry) {
+        free(cache->tmem);
+        free(cache->entry);
+        memset(cache, 0, sizeof(*cache));
+        return false;
+    }
     cache->read_guest = read_guest;
     cache->user = user;
+    cache->unit_dirty = 0xFF;
+    cache->epoch = 1;
     return true;
 }
 
 void gx_texture_cache_destroy(GXTextureCache *cache) {
     if (!cache) return;
-    for (uint32_t i = 0; i < GX_TEXTURE_CACHE_CAP; ++i)
-        destroy_entry(&cache->entry[i], true);
+    for (uint32_t i = 0; cache->entry && i < GX_TEXTURE_CACHE_CAP; ++i)
+        if (cache->entry[i].valid) free(cache->entry[i].texture.surface.image);
+    for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i)
+        free(cache->copy[i].texture.surface.image);
+    free(cache->entry);
     free(cache->tmem);
     memset(cache, 0, sizeof(*cache));
 }
 
-void gx_texture_cache_destroy_after_gpu_idle(GXTextureCache *cache) {
+void gx_texture_cache_new_epoch(GXTextureCache *cache) {
     if (!cache) return;
-    for (uint32_t i = 0; i < GX_TEXTURE_CACHE_CAP; ++i)
-        destroy_entry(&cache->entry[i], false);
-    free(cache->tmem);
-    memset(cache, 0, sizeof(*cache));
-}
-
-void gx_texture_cache_invalidate_all(GXTextureCache *cache) {
-    if (!cache) return;
-    for (uint32_t i = 0; i < GX_TEXTURE_CACHE_CAP; ++i)
-        cache->entry[i].stale = true;
+    ++cache->epoch;
+    wii_dirty_tick();
+    cache->unit_dirty = 0xFF;
 }
 
 void gx_texture_cache_reset_state(GXTextureCache *cache) {
@@ -738,16 +852,7 @@ void gx_texture_cache_reset_state(GXTextureCache *cache) {
     memset(cache->sampler_valid, 0, sizeof(cache->sampler_valid));
     cache->tlut_source = 0;
     if (cache->tmem) memset(cache->tmem, 0, GX_TEXTURE_TMEM_SIZE);
-    gx_texture_cache_invalidate_all(cache);
-}
-
-void gx_texture_cache_invalidate_range(GXTextureCache *cache, uint32_t ea, uint32_t size) {
-    if (!cache || size == 0) return;
-    for (uint32_t i = 0; i < GX_TEXTURE_CACHE_CAP; ++i) {
-        GXTextureCacheEntry *entry = &cache->entry[i];
-        if (entry->source_size && ranges_overlap(entry->source_ea, entry->source_size, ea, size))
-            entry->stale = true;
-    }
+    gx_texture_cache_new_epoch(cache);
 }
 
 void gx_texture_cache_apply_bp(GXTextureCache *cache, uint8_t reg, uint32_t value) {
@@ -767,11 +872,11 @@ void gx_texture_cache_apply_bp(GXTextureCache *cache, uint8_t reg, uint32_t valu
                                                  : NULL;
         if (source) memcpy(cache->tmem + offset, source, size);
         else memset(cache->tmem + offset, 0, size);
-        invalidate_tlut_range(cache, offset, size);
+        cache->unit_dirty = 0xFF;
         return;
     }
     if (reg == 0x66) {
-        gx_texture_cache_invalidate_all(cache);
+        gx_texture_cache_new_epoch(cache);
         return;
     }
     if (reg < 0x80u || reg > 0xBFu) return;
@@ -781,6 +886,7 @@ void gx_texture_cache_apply_bp(GXTextureCache *cache, uint8_t reg, uint32_t valu
     const uint8_t field = (address >> 2) & 7u;
     if (unit >= GX_TEXTURE_MAX_UNITS) return;
     GXTextureUnit *state = &cache->unit[unit];
+    cache->unit_dirty |= (uint8_t)(1u << unit);
     switch (field) {
     case 0: state->mode0 = value; cache->sampler_valid[unit] = false; break;
     case 1: state->mode1 = value; cache->sampler_valid[unit] = false; break;
@@ -793,35 +899,286 @@ void gx_texture_cache_apply_bp(GXTextureCache *cache, uint8_t reg, uint32_t valu
     }
 }
 
-GX2Texture *gx_texture_cache_get_texture_unit(GXTextureCache *cache, const GXTextureUnit *unit) {
-    if (!cache || !cache->read_guest || !unit) return NULL;
-    GXTextureDesc desc;
-    if (!texture_desc_from_unit(unit, &desc)) return NULL;
-    const uint8_t *source = cache->read_guest(cache->user, desc.source_ea, desc.source_size);
-    if (!source || (desc.tlut_size && !cache->tmem)) return NULL;
-    const uint8_t *tlut = desc.tlut_size ? cache->tmem + desc.tlut_offset : NULL;
-    const uint64_t source_hash = hash_bytes(source, desc.source_size);
-    const uint64_t tlut_hash = desc.tlut_size ? hash_bytes(tlut, desc.tlut_size) : 0;
+static bool take_sum(GXTextureCache *cache, GXGuestSum *sum, uint32_t ea, uint32_t size) {
+    const uint8_t *data = cache->read_guest ? cache->read_guest(cache->user, ea, size) : NULL;
+    if (!data) return false;
+    gx_guest_sum_take(sum, ea, data, size);
+    return true;
+}
 
-    GXTextureCacheEntry *entry = find_entry(cache, unit, &desc);
-    if (!entry->valid || entry->stale || entry->source_hash != source_hash ||
-        entry->tlut_hash != tlut_hash) {
-        if (!upload_entry(entry, unit, &desc, source, tlut)) {
-            entry->valid = false;
+static bool guest_unchanged(GXTextureCache *cache, GXGuestSum *sum, uint32_t ea) {
+    const uint8_t *data = cache->read_guest ? cache->read_guest(cache->user, ea, sum->size) : NULL;
+    return data && gx_guest_sum_check(sum, ea, data, NULL);
+}
+
+static bool copy_current(GXTextureCache *cache, GXTextureCopy *copy) {
+    if (copy->epoch == cache->epoch) return true;
+    copy->epoch = cache->epoch;
+    if (!guest_unchanged(cache, &copy->guest_sum, copy->dst_ea)) copy->valid = false;
+    return copy->valid;
+}
+
+static GX2Texture *find_copy(GXTextureCache *cache, const GXTextureDesc *desc) {
+    for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i) {
+        GXTextureCopy *copy = &cache->copy[i];
+        if (!copy->valid || copy->to_xfb || !copy->packed || copy->dst_ea != desc->source_ea ||
+            copy->layout != desc->fmt || copy->width != desc->width ||
+            copy->height != desc->height)
+            continue;
+        if (!copy_current(cache, copy)) return NULL;
+        copy->last_used = ++cache->clock;
+        return &copy->texture;
+    }
+    return NULL;
+}
+
+static void apply_copies(GXTextureCache *cache, GXTextureCacheEntry *entry,
+                         const GXTextureDesc *desc) {
+    if (!cache->patch) return;
+    const uint32_t size = (uint32_t)gx_texture_encoded_size((int)desc->width, (int)desc->height, desc->fmt);
+    const uint32_t block_w = (uint32_t)gx_texture_block_width(desc->fmt);
+    const uint32_t block_h = (uint32_t)gx_texture_block_height(desc->fmt);
+    const uint32_t tile = desc->fmt == GX_TF_RGBA8 ? 64u : 32u;
+    const uint32_t stride = (desc->width + block_w - 1u) / block_w * tile;
+    for (;;) {
+        GXTextureCopy *next = NULL;
+        for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i) {
+            GXTextureCopy *copy = &cache->copy[i];
+            if (copy->valid && !copy->to_xfb && copy->layout == desc->fmt &&
+                copy->serial > entry->patched && copy->dst_ea >= desc->source_ea &&
+                copy->dst_ea - desc->source_ea < size &&
+                (copy->stride == 0 || copy->stride == stride) &&
+                (!next || copy->serial < next->serial))
+                next = copy;
+        }
+        if (!next) return;
+        entry->patched = next->serial;
+        const uint32_t at = next->dst_ea - desc->source_ea;
+        if (at % tile || !copy_current(cache, next)) continue;
+        cache->patch(cache->patch_user, next, &entry->texture, at % stride / tile * block_w,
+                     at / stride * block_h);
+        entry->flat = false;
+    }
+}
+
+static void copy_format(const GXTextureCopyDesc *desc, GXTextureCopy *out) {
+    enum { R, G, B, A, ONE = GX2_SQ_SEL_1 };
+    uint32_t count = 4;
+    uint8_t kept[2] = {R, A};
+    GX2SurfaceFormat format = GX_TEXTURE_GX2_FORMAT;
+    bool opaque = desc->to_xfb;
+    if (!desc->to_xfb) {
+        switch (desc->format) {
+        case GX_COPY_R4: case GX_COPY_R8_1: case GX_COPY_R8: count = 1; break;
+        case GX_COPY_A8:     count = 1; kept[0] = A; break;
+        case GX_COPY_G8:     count = 1; kept[0] = G; break;
+        case GX_COPY_B8:     count = 1; kept[0] = B; break;
+        case GX_COPY_RA4: case GX_COPY_RA8: count = 2; break;
+        case GX_COPY_RG8:    count = 2; kept[1] = G; break;
+        case GX_COPY_GB8:    count = 2; kept[0] = G; kept[1] = B; break;
+        case GX_COPY_RGB565: format = GX2_SURFACE_FORMAT_UNORM_R5_G6_B5; opaque = true; break;
+        default: break;
+        }
+    }
+    const uint8_t all[4] = {R, G, B, A};
+    memcpy(out->source, all, sizeof all);
+    uint8_t read[4] = {R, G, B, opaque ? ONE : A};
+    if (count < 4) {
+        // The intensity shader works on the EFB's own channels and leaves its result in red.
+        const bool compact = !desc->intensity || (count == 1 && kept[0] == R);
+        if (compact) {
+            format = count == 1 ? GX2_SURFACE_FORMAT_UNORM_R8 : GX2_SURFACE_FORMAT_UNORM_R8_G8;
+            if (!desc->intensity)
+                for (uint32_t c = 0; c < 4; ++c) out->source[c] = kept[c & (count - 1u)];
+        }
+        read[0] = read[1] = read[2] = compact ? 0 : kept[0];
+        read[3] = count == 1 ? read[0] : compact ? 1 : kept[1];
+    }
+    out->texture.surface.format = format;
+    out->texture.compMap = GX2_COMP_MAP(read[0], read[1], read[2], read[3]);
+}
+
+#define COPY_KEEP 256u      // later kept copies
+
+GXTextureCopy *gx_texture_cache_begin_copy(GXTextureCache *cache, const GXTextureCopyDesc *desc) {
+    if (!cache || !desc || !desc->width || !desc->height) return NULL;
+    const uint32_t dst_ea = canonical_guest_ea(desc->dst_ea);
+    GXTextureCopy layout;
+    copy_format(desc, &layout);
+    const GX2SurfaceFormat format = layout.texture.surface.format;
+    GXTextureCopy *slot = NULL, *spare = NULL;
+    bool spare_stale = false;
+    for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i) {
+        GXTextureCopy *copy = &cache->copy[i];
+        if (copy->valid && ranges_overlap(copy->dst_ea, copy->size, dst_ea, desc->dst_size))
+            copy->valid = false;
+        if (copy->dst_ea == dst_ea && copy->texture.surface.image && copy->width == desc->width &&
+            copy->height == desc->height && copy->texture.surface.format == format)
+            slot = copy;
+
+        const bool stale = !copy->texture.surface.image ||
+                           (!copy->valid && cache->copies_made - copy->serial > COPY_KEEP);
+        if (!spare || (stale && !spare_stale) ||
+            (stale == spare_stale && copy->last_used < spare->last_used)) {
+            spare = copy;
+            spare_stale = stale;
+        }
+    }
+    if (!slot) slot = spare;
+
+    if (slot->dst_ea != dst_ea || !slot->texture.surface.image ||
+        slot->width != desc->width ||
+        slot->height != desc->height || slot->texture.surface.format != format) {
+        gx_stream_retire(slot->texture.surface.image);
+        memset(slot, 0, sizeof(*slot));
+        slot->width = desc->width;
+        slot->height = desc->height;
+        slot->texture.surface.width = desc->width * desc->scale;
+        slot->texture.surface.height = desc->height * desc->scale;
+        slot->texture.surface.mipLevels = 1;
+        slot->texture.surface.format = format;
+        slot->texture.surface.use = GX2_SURFACE_USE_TEXTURE_COLOR_BUFFER_TV;
+        slot->texture.surface.tileMode = GX2_TILE_MODE_DEFAULT;
+        if (!allocate_texture(cache, &slot->texture)) {
+            memset(slot, 0, sizeof(*slot));
             return NULL;
         }
-        entry->source_hash = source_hash;
-        entry->tlut_hash = tlut_hash;
-        entry->valid = true;
-        entry->stale = false;
+        slot->target.surface = slot->texture.surface;
+        slot->target.viewNumSlices = 1;
+        GX2InitColorBufferRegs(&slot->target);
     }
+    slot->texture.compMap = layout.texture.compMap;
+    memcpy(slot->source, layout.source, sizeof slot->source);
+    GX2InitTextureRegs(&slot->texture);
+    slot->dst_ea = dst_ea;
+    slot->size = desc->dst_size;
+    slot->layout = gx_texture_copy_layout(desc->format);
+    slot->stride = 0;
+    slot->packed = true;
+    if (!desc->to_xfb && desc->height > (uint32_t)gx_texture_block_height(slot->layout)) {
+        const uint32_t row = (uint32_t)gx_texture_encoded_size((int)desc->width, 1, slot->layout);
+        slot->stride = desc->dst_stride;
+        slot->packed = desc->dst_stride == row;
+        if (!slot->packed) slot->size = row;
+    }
+    slot->to_xfb = desc->to_xfb;
+    if (!desc->to_xfb && (slot->guest_sum.size != slot->size ||
+                          !guest_unchanged(cache, &slot->guest_sum, dst_ea)) &&
+        !take_sum(cache, &slot->guest_sum, dst_ea, slot->size))
+        return NULL;
+    slot->epoch = cache->epoch;
+    slot->last_used = ++cache->clock;
+    slot->valid = true;
+    cache->unit_dirty = 0xFF;
+    slot->serial = ++cache->copies_made;
+    return slot;
+}
+
+GXTextureCopy *gx_texture_cache_find_xfb(GXTextureCache *cache, uint32_t ea) {
+    if (!cache) return NULL;
+    ea = canonical_guest_ea(ea);
+    GXTextureCopy *found = NULL;
+    for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i) {
+        GXTextureCopy *copy = &cache->copy[i];
+        if (copy->valid && copy->to_xfb && ea >= copy->dst_ea && ea < copy->dst_ea + copy->size &&
+            (!found || copy->last_used > found->last_used))
+            found = copy;
+    }
+    return found;
+}
+
+static bool find_flat_texel(const GX2Surface *surface, uint8_t texel[4]) {
+    if (surface->mipLevels > 1) return false;
+    const uint32_t size = surface->format == GX2_SURFACE_FORMAT_UNORM_R8 ? 1u : 4u;
+    const uint8_t *first = surface->image;
+    for (uint32_t y = 0; y < surface->height; ++y) {
+        const uint8_t *row = first + (size_t)y * surface->pitch * size;
+        for (uint32_t x = 0; x < surface->width; ++x)
+            if (memcmp(row + (size_t)x * size, first, size) != 0) return false;
+    }
+    for (uint32_t c = 0; c < 4; ++c) texel[c] = first[size == 1u ? 0 : c];
+    return true;
+}
+
+static GX2Texture *resolve_unit(GXTextureCache *cache, const GXTextureUnit *unit) {
+    GXTextureDesc desc;
+    if (!cache->read_guest || !texture_desc_from_unit(unit, &desc)) return NULL;
+    GX2Texture *copied = find_copy(cache, &desc);
+    if (copied) return copied;
+
+    const uint8_t *source = cache->read_guest(cache->user, desc.source_ea, desc.source_size);
+    if (!source) return NULL;
+    const uint8_t *tlut = desc.tlut_size ? cache->tmem + desc.tlut_offset : NULL;
+    const uint64_t tlut_hash = tlut ? hash_bytes(tlut, desc.tlut_size) : 0;
+    const uint32_t bucket = bucket_for(desc.source_ea, unit->image0);
+
+    GXTextureCacheEntry *entry = NULL;
+    for (uint16_t id = cache->bucket[bucket]; id; id = cache->entry[id - 1u].next)
+        if (entry_matches(&cache->entry[id - 1u], unit->image0, desc.tlutfmt, &desc, tlut_hash)) {
+            entry = &cache->entry[id - 1u];
+            break;
+        }
+    if (entry && entry->epoch != cache->epoch &&
+        !guest_unchanged(cache, &entry->source_sum, desc.source_ea)) {
+        drop_entry(cache, entry);
+        entry = NULL;
+    }
+    if (!entry) {
+        GXGuestSum source_sum;
+        GX2Texture texture = {
+            .surface = {.width = desc.width, .height = desc.height, .mipLevels = desc.levels,
+                        .use = GX2_SURFACE_USE_TEXTURE, .tileMode = GX2_TILE_MODE_LINEAR_ALIGNED},
+            .compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A),
+        };
+        texture.surface.format = GX_TEXTURE_GX2_FORMAT;
+        if (keeps_one_channel(&desc)) {
+            texture.surface.format = GX2_SURFACE_FORMAT_UNORM_R8;
+            texture.compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_R, GX2_SQ_SEL_R, GX2_SQ_SEL_R);
+        }
+        const uint32_t bytes = allocate_texture(cache, &texture);
+        if (!bytes) return NULL;
+        if (!upload_texture(&texture, &desc, source, tlut, &source_sum)) {
+            free(texture.surface.image);
+            return NULL;
+        }
+        entry = oldest_entry(cache, true);
+        drop_entry(cache, entry);
+        *entry = (GXTextureCacheEntry){
+            .texture = texture, .source_ea = desc.source_ea, .source_size = desc.source_size,
+            .tlut_size = desc.tlut_size, .levels = desc.levels, .image0 = unit->image0,
+            .tlut_format = desc.tlutfmt, .source_sum = source_sum, .tlut_hash = tlut_hash,
+            .bytes = bytes, .next = cache->bucket[bucket], .valid = true,
+        };
+        entry->flat = find_flat_texel(&texture.surface, entry->texel);
+        cache->bucket[bucket] = (uint16_t)(entry - cache->entry + 1);
+        cache->bytes += bytes;
+    }
+    entry->epoch = cache->epoch;
     entry->last_used = ++cache->clock;
+    apply_copies(cache, entry, &desc);
     return &entry->texture;
 }
 
 GX2Texture *gx_texture_cache_get_texture(GXTextureCache *cache, uint8_t texmap) {
     if (!cache || texmap >= GX_TEXTURE_MAX_UNITS) return NULL;
-    return gx_texture_cache_get_texture_unit(cache, &cache->unit[texmap]);
+    const uint8_t bit = (uint8_t)(1u << texmap);
+    if (cache->unit_dirty & bit) {
+        GX2Texture *texture = resolve_unit(cache, &cache->unit[texmap]);
+        cache->bound[texmap] = texture;
+        cache->unit_dirty &= (uint8_t)~bit;
+    }
+    return cache->bound[texmap];
+}
+
+bool gx_texture_cache_flat_texel(GXTextureCache *cache, uint8_t texmap, uint8_t texel[4]) {
+    const GX2Texture *texture = gx_texture_cache_get_texture(cache, texmap);
+    if (!texture) return false;
+    for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i)
+        if (texture == &cache->copy[i].texture) return false;
+    const GXTextureCacheEntry *entry = (const GXTextureCacheEntry *)(const void *)
+        ((const uint8_t *)texture - offsetof(GXTextureCacheEntry, texture));
+    if (entry->flat) memcpy(texel, entry->texel, 4);
+    return entry->flat;
 }
 
 GX2Sampler *gx_texture_cache_get_sampler(GXTextureCache *cache, uint8_t texmap) {
@@ -878,6 +1235,16 @@ int gx_texture_selftest(void) {
         memset(out, 0, sizeof(out));
         gx_texture_decode(out, src, 8, 4, GX_TF_I8, NULL, 0);
         if (!px_eq(out, 0x3C, 0x3C, 0x3C, 0x3C)) return 0;
+    }
+    {
+        uint8_t src[16 * 8], wide[16 * 8 * 4], narrow[24 * 8];
+        for (uint32_t i = 0; i < sizeof src; ++i) src[i] = (uint8_t)(i * 7u + 1u);
+        gx_texture_decode(wide, src, 16, 8, GX_TF_I8, NULL, 0);
+        memset(narrow, 0, sizeof narrow);
+        gx_texture_untile_i8(narrow, 24, src, 13, 7);
+        for (uint32_t y = 0; y < 8; ++y)
+            for (uint32_t x = 0; x < 24; ++x)
+                if (narrow[y * 24 + x] != (x < 13 && y < 7 ? wide[(y * 16 + x) * 4] : 0)) return 0;
     }
     // IA4
     {
@@ -991,7 +1358,6 @@ int gx_texture_selftest(void) {
             return 0;
         }
 
-        // Unit 4 lives at BP 0xA0, proving the split unit-address encoding.
         gx_texture_cache_apply_bp(&cache, 0xA0, (2u << 5));
         gx_texture_cache_apply_bp(&cache, 0xE0, 0xFFFFFFu);
         if (cache.unit[4].mode0 != (2u << 5)) {
@@ -1012,22 +1378,28 @@ int gx_texture_selftest(void) {
             return 0;
         }
 
-        GXTextureCacheEntry *entry = &cache.entry[0];
-        entry->source_ea = 0x40;
-        entry->source_size = 96;
-        entry->valid = true;
-        gx_texture_cache_invalidate_range(&cache, 0x80000060u, 4);
-        if (!entry->stale) {
-            gx_texture_cache_destroy(&cache);
-            return 0;
-        }
-        entry->stale = false;
+        // A texture invalidate makes every unit look at guest memory again. Ugh.
+        cache.unit_dirty = 0;
+        const uint32_t epoch = cache.epoch;
         gx_texture_cache_apply_bp(&cache, 0x66, 0);
-        if (!entry->stale) {
+        if (cache.epoch == epoch || cache.unit_dirty != 0xFF ||
+            hash_bytes(memory.bytes, 64) == hash_bytes(memory.bytes, 63)) {
             gx_texture_cache_destroy(&cache);
             return 0;
         }
+
+        GXTextureCopyDesc copy = {.dst_size = 64, .dst_stride = 32, .width = 8, .height = 8, .scale = 1,
+                                  .format = GX_COPY_R8};
+        GXTextureCopyDesc small = copy;
+        small.dst_size = 32;
+        small.height = 4;
+        const GXTextureCopy *first = gx_texture_cache_begin_copy(&cache, &copy);
+        const GXTextureCopy *second = gx_texture_cache_begin_copy(&cache, &small);
+        const bool kept = first && second && first != second && !first->valid && second->valid &&
+                          gx_texture_cache_begin_copy(&cache, &copy) == first &&
+                          gx_texture_cache_begin_copy(&cache, &small) == second;
         gx_texture_cache_destroy(&cache);
+        if (!kept) return 0;
     }
 
     // EFB-copy encode

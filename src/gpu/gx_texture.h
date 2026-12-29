@@ -13,6 +13,8 @@
 #include <gx2/sampler.h>
 #include <gx2/texture.h>
 
+#include "gpu/gx_guest_sum.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -60,7 +62,9 @@ typedef enum {
 #define GX_TEXTURE_GX2_FORMAT GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8
 
 #define GX_TEXTURE_MAX_UNITS 8
-#define GX_TEXTURE_CACHE_CAP 32
+#define GX_TEXTURE_CACHE_CAP 1024
+#define GX_TEXTURE_COPY_CAP  64
+#define GX_TEXTURE_BUDGET    (256u * 1024u * 1024u)
 #define GX_TEXTURE_TMEM_SIZE (1024u * 1024u)
 
 // BP texture-unit state.
@@ -75,41 +79,87 @@ typedef struct {
 } GXTextureUnit;
 
 typedef const uint8_t *(*GXTextureGuestRead)(void *user, uint32_t ea, uint32_t size);
+typedef struct GXTextureCopy GXTextureCopy;
+
+// Draw a copy over part of a texture.
+typedef void (*GXTexturePatch)(void *user, const GXTextureCopy *copy, const GX2Texture *texture,
+                               uint32_t x, uint32_t y);
 
 typedef struct {
     GX2Texture texture;
     uint32_t   source_ea;
     uint32_t   source_size;
-    uint32_t   tlut_offset;
     uint32_t   tlut_size;
     uint32_t   levels;
     uint32_t   image0;
-    uint32_t   image1;
-    uint32_t   image2;
-    uint32_t   image3;
-    uint32_t   tlut;
-    uint64_t   source_hash;
+    uint32_t   tlut_format;
+    GXGuestSum source_sum;
     uint64_t   tlut_hash;
+    uint32_t   bytes;
     uint32_t   last_used;
-    bool       allocated;
+    uint32_t   epoch;       // guest memory last compared at
+    uint32_t   patched;     // serial of the last copy drawn over it
+    uint16_t   next;
+    bool       flat;
+    uint8_t    texel[4];
     bool       valid;
-    bool       stale;
 } GXTextureCacheEntry;
+
+// An EFB copy kept on the GPU.
+struct GXTextureCopy {
+    GX2Texture     texture;
+    GX2ColorBuffer target;
+    uint8_t        source[4];
+    uint32_t       dst_ea;
+    uint32_t       size;
+    uint32_t       stride;
+    bool           packed;    // no gaps between rows
+    uint32_t       width;
+    uint32_t       height;
+    GXGuestSum     guest_sum;
+    uint32_t       last_used;
+    uint32_t       epoch;
+    uint32_t       serial;    // of the copy command that filled it
+    GXTextureFormat layout;
+    bool           to_xfb;
+    bool           valid;
+};
+
+typedef struct {
+    uint32_t     dst_ea;
+    uint32_t     dst_size;
+    uint32_t     dst_stride;
+    uint32_t     width;
+    uint32_t     height;
+    uint32_t     scale;
+    GXCopyFormat format;
+    bool         intensity;
+    bool         to_xfb;
+} GXTextureCopyDesc;
 
 // Main-memory texture cache and the emulated 1 MiB texture-memory backing used
 // for TLUT loads.
 typedef struct {
-    GXTextureUnit       unit[GX_TEXTURE_MAX_UNITS];
-    GXTextureCacheEntry entry[GX_TEXTURE_CACHE_CAP];
-    GX2Sampler          sampler[GX_TEXTURE_MAX_UNITS];
-    uint32_t            sampler_mode0[GX_TEXTURE_MAX_UNITS];
-    uint32_t            sampler_mode1[GX_TEXTURE_MAX_UNITS];
-    uint8_t            *tmem;
-    uint32_t            tlut_source;
-    uint32_t            clock;
-    GXTextureGuestRead  read_guest;
-    void               *user;
-    bool                sampler_valid[GX_TEXTURE_MAX_UNITS];
+    GXTextureUnit        unit[GX_TEXTURE_MAX_UNITS];
+    GX2Texture          *bound[GX_TEXTURE_MAX_UNITS];
+    uint8_t              unit_dirty;
+    GXTextureCacheEntry *entry;
+    uint16_t             bucket[GX_TEXTURE_CACHE_CAP];
+    GXTextureCopy        copy[GX_TEXTURE_COPY_CAP];
+    uint32_t             bytes;
+    GX2Sampler           sampler[GX_TEXTURE_MAX_UNITS];
+    uint32_t             sampler_mode0[GX_TEXTURE_MAX_UNITS];
+    uint32_t             sampler_mode1[GX_TEXTURE_MAX_UNITS];
+    uint8_t             *tmem;
+    uint32_t             tlut_source;
+    uint32_t             clock;
+    uint32_t             epoch;
+    GXTextureGuestRead   read_guest;
+    void                *user;
+    GXTexturePatch       patch;
+    void                *patch_user;
+    uint32_t             copies_made;
+    bool                 sampler_valid[GX_TEXTURE_MAX_UNITS];
 } GXTextureCache;
 
 // Tile dimensions of a format in texels.
@@ -120,6 +170,9 @@ int gx_texture_block_height(GXTextureFormat fmt);
 int gx_texture_encoded_size(int width, int height, GXTextureFormat fmt);
 
 // Palette size in bytes for an indexed format.
+int gx_texture_untile_i8(uint8_t *dst, uint32_t pitch, const uint8_t *src, uint32_t width,
+                         uint32_t height);
+
 int gx_texture_palette_size(GXTextureFormat fmt);
 
 // Decode an encoded GX texture into a linear RGBA8 surface.
@@ -141,13 +194,17 @@ void gx_texture_cache_reset_state(GXTextureCache *cache);
 // Fold a BP texture/TLUT command.
 void gx_texture_cache_apply_bp(GXTextureCache *cache, uint8_t reg, uint32_t value);
 
-void gx_texture_cache_invalidate_range(GXTextureCache *cache, uint32_t ea, uint32_t size);
-void gx_texture_cache_invalidate_all(GXTextureCache *cache);
+// Compare guest memory again before the next use of each texture.
+void gx_texture_cache_new_epoch(GXTextureCache *cache);
+
+GXTextureCopy *gx_texture_cache_begin_copy(GXTextureCache *cache, const GXTextureCopyDesc *desc);
+
+GXTextureCopy *gx_texture_cache_find_xfb(GXTextureCache *cache, uint32_t ea);
 
 GX2Texture *gx_texture_cache_get_texture(GXTextureCache *cache, uint8_t texmap);
+
+bool gx_texture_cache_flat_texel(GXTextureCache *cache, uint8_t texmap, uint8_t texel[4]);
 GX2Sampler *gx_texture_cache_get_sampler(GXTextureCache *cache, uint8_t texmap);
-GX2Texture *gx_texture_cache_get_texture_unit(GXTextureCache *cache,
-                                               const GXTextureUnit *unit);
 void gx_texture_sampler_from_unit(GX2Sampler *sampler, const GXTextureUnit *unit);
 
 int gx_texture_selftest(void);
