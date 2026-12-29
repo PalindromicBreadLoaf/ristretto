@@ -59,6 +59,8 @@ typedef struct {
     uint8_t  input_semantics[GX2_MAX_PS_INPUTS];
     uint32_t num_inputs;
     uint32_t num_color_exports;  // MRT count
+    bool     uses_kill;
+    bool     exports_depth;
 } Gx2PsShape;
 
 // Fill the register mirror from a shape.

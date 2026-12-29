@@ -25,6 +25,7 @@ typedef struct {
     bool     transform_position;
     bool     has_fog;        // export projected position
     bool     texgen[8];
+    bool     projected[8];
     // Per-vertex diffuse lighting for colour channel 0.
     struct {
         bool     enable;
@@ -44,7 +45,10 @@ typedef struct {
 typedef struct {
     bool sample_texture;  // sample texture unit 0 at the interpolated texcoord
     bool modulate_color;  // multiply the sample by the interpolated colour
+    bool split_depth;     // treat the sample as 24-bit depth
 } ShaderGenPs;
+
+#define SHADER_GEN_DEPTH_CFILE_COUNT 4
 
 // Emit the R700 microcode program into buf.
 size_t shader_gen_vs(uint8_t *buf, size_t cap, const ShaderGenVs *cfg);

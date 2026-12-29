@@ -228,7 +228,8 @@ size_t shader_gen_vs(uint8_t *buf, size_t cap, const ShaderGenVs *cfg)
     }
     for (uint32_t k = 0; k < cfg->num_texcoords; ++k) {
         bool last = emitted + 1 == nparam;
-        r700_prog_cf(&p, r700_cf_export(R700_EXPORT_PARAM, base, tc_gpr0 + k, kSelXY00,
+        r700_prog_cf(&p, r700_cf_export(R700_EXPORT_PARAM, base, tc_gpr0 + k,
+                                        cfg->projected[k] ? kSelXYZW : kSelXY00,
                                         last, false,
                                         last ? R700_CF_EXPORT_DONE : R700_CF_EXPORT));
         ++base;
@@ -239,6 +240,47 @@ size_t shader_gen_vs(uint8_t *buf, size_t cap, const ShaderGenVs *cfg)
                                         true, false, R700_CF_EXPORT_DONE));
 
     return r700_prog_finalize(&p);
+}
+
+static uint32_t float_bits(float f)
+{
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof bits);
+    return bits;
+}
+
+// R0.x = depth. R1.xyz = its bytes (high to low). R2 = the bytes each output channel wants.
+static uint32_t emit_split_depth(R700Inst64 *buf)
+{
+    uint32_t n = 0;
+    buf[n++] = r700_alu_op2(R700_OP2_MUL, 0, R700_CHAN_X, 0, R700_CHAN_X, false,
+                            R700_ALU_SRC_LITERAL, R700_CHAN_X, false, false, true, true);
+    buf[n++] = r700_alu_literal(float_bits(16777215.0f), 0);
+    buf[n++] = r700_alu_op2(R700_OP2_RNDNE, 0, R700_CHAN_X, 0, R700_CHAN_X, false,
+                            R700_ALU_SRC_0, 0, false, false, true, true);
+    for (uint32_t ch = 0; ch < 2; ++ch)
+        buf[n++] = r700_alu_op2(R700_OP2_MUL, 1, ch, 0, R700_CHAN_X, false,
+                                R700_ALU_SRC_LITERAL, ch, false, false, true, ch == 1);
+    buf[n++] = r700_alu_literal(float_bits(1.0f / 65536.0f), float_bits(1.0f / 256.0f));
+    for (uint32_t ch = 0; ch < 2; ++ch)
+        buf[n++] = r700_alu_op2(R700_OP2_FLOOR, 1, ch, 1, ch, false, R700_ALU_SRC_0, 0, false,
+                                false, true, ch == 1);
+    buf[n++] = r700_alu_op3(R700_OP3_MULADD, 1, R700_CHAN_Y, 1, R700_CHAN_X, false,
+                            R700_ALU_SRC_LITERAL, R700_CHAN_X, false, 1, R700_CHAN_Y, false,
+                            false, false);
+    buf[n++] = r700_alu_op3(R700_OP3_MULADD, 1, R700_CHAN_Z, 1, R700_CHAN_Y, false,
+                            R700_ALU_SRC_LITERAL, R700_CHAN_X, false, 0, R700_CHAN_X, false,
+                            false, true);
+    buf[n++] = r700_alu_literal(float_bits(-256.0f), 0);
+    for (uint32_t byte = 0; byte < 3; ++byte)
+        for (uint32_t ch = 0; ch < 4; ++ch)
+            buf[n++] = r700_alu_op3(R700_OP3_MULADD, 2, ch, 1, byte, false,
+                                    R700_ALU_SRC_CFILE(byte), ch, false,
+                                    byte ? 2 : R700_ALU_SRC_0, byte ? ch : 0, false, false, ch == 3);
+    for (uint32_t ch = 0; ch < 4; ++ch)
+        buf[n++] = r700_alu_op2(R700_OP2_ADD, 2, ch, 2, ch, false, R700_ALU_SRC_CFILE(3), ch, false,
+                                false, true, ch == 3);
+    return n;
 }
 
 size_t shader_gen_ps(uint8_t *buf, size_t cap, const ShaderGenPs *cfg)
@@ -267,6 +309,14 @@ size_t shader_gen_ps(uint8_t *buf, size_t cap, const ShaderGenPs *cfg)
         r700_prog_cf(&p, r700_cf(tex_addr, R700_CF_TEX, 1, true, false, true));
         r700_prog_cf(&p, r700_cf_alu(alu_addr, 4, true));
         r700_prog_cf(&p, r700_cf_export(R700_EXPORT_PIXEL, 0, 0, kSelXYZW,
+                                        true, true, R700_CF_EXPORT_DONE));
+    } else if (cfg->split_depth) {
+        R700Inst128 tex = r700_tex_sample(0, 0, 0, 0, kCoord2D, kSelXYZW);
+        if (!r700_prog_tex_clause(&p, &tex, 1, true, true)) return 0;
+        R700Inst64 alu[32];
+        const uint32_t n = emit_split_depth(alu);
+        if (!r700_prog_alu_clause(&p, alu, n, true)) return 0;
+        r700_prog_cf(&p, r700_cf_export(R700_EXPORT_PIXEL, 0, 2, kSelXYZW,
                                         true, true, R700_CF_EXPORT_DONE));
     } else if (cfg->sample_texture) {
         // Sample straight into R0 and export it.
@@ -305,8 +355,10 @@ void shader_gen_vs_shape(const ShaderGenVs *cfg, Gx2VsShape *out)
     for (uint32_t k = 0; k < cfg->num_texcoords; ++k)
         out->export_semantics[exports++] =
             (uint8_t)((cfg->has_color ? 1u : 0u) + (cfg->has_color1 ? 1u : 0u) + k);
-    if (cfg->has_fog)
-        out->export_semantics[exports++] = (uint8_t)exports;
+    if (cfg->has_fog) {
+        out->export_semantics[exports] = (uint8_t)exports;
+        ++exports;
+    }
     out->num_exports = exports;
 }
 
@@ -317,7 +369,7 @@ void shader_gen_ps_shape(const ShaderGenPs *cfg, Gx2PsShape *out)
     if (cfg->modulate_color) out->input_semantics[inputs++] = 0;
     if (cfg->sample_texture) out->input_semantics[inputs++] = 1;
     out->num_inputs = inputs;
-    out->num_gprs = inputs ? inputs : 1;
+    out->num_gprs = cfg->split_depth ? 3 : inputs ? inputs : 1;
     out->stack_size = 0;
     out->num_color_exports = 1;
 }

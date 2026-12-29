@@ -24,8 +24,9 @@ enum {
     GX2_SPI_PS_IN_CONTROL_0_FLAGS = 0x14000000u,
     // SPI_PS_INPUT_CNTL_n: DEFAULT_VAL=1.
     GX2_SPI_PS_INPUT_CNTL_FLAGS   = 0x00000100u,
-    GX2_CB_SHADER_CONTROL         = 0x00000001u,
     GX2_DB_SHADER_CONTROL         = 0x00000010u,
+    GX2_DB_SHADER_Z_EXPORT        = 0x00000001u,
+    GX2_DB_SHADER_KILL_ENABLE     = 0x00000040u,
     GX2_VGT_VERTEX_REUSE_BLOCK    = 0x0000000Eu,
     GX2_VGT_HOS_REUSE_DEPTH       = 0x00000010u,
 };
@@ -91,7 +92,7 @@ bool gx2_ps_regs(Gx2PsRegs *out, const Gx2PsShape *shape)
     out->sq_pgm_resources_ps = sq_pgm_resources(shape->num_gprs, shape->stack_size);
 
     // SQ_PGM_EXPORTS_PS
-    out->sq_pgm_exports_ps = shape->num_color_exports << 1;
+    out->sq_pgm_exports_ps = shape->num_color_exports << 1 | (shape->exports_depth ? 1u : 0u);
 
     // SPI_PS_IN_CONTROL_0
     out->spi_ps_in_control_0 =
@@ -106,8 +107,10 @@ bool gx2_ps_regs(Gx2PsRegs *out, const Gx2PsShape *shape)
     for (uint32_t i = 0; i < shape->num_color_exports; ++i)
         out->cb_shader_mask |= 0xFu << (i * 4u);
 
-    out->cb_shader_control = GX2_CB_SHADER_CONTROL;
-    out->db_shader_control = GX2_DB_SHADER_CONTROL;
+    out->cb_shader_control = used_mask(shape->num_color_exports);
+    out->db_shader_control = (shape->exports_depth ? GX2_DB_SHADER_Z_EXPORT
+                                                   : GX2_DB_SHADER_CONTROL) |
+                             (shape->uses_kill ? GX2_DB_SHADER_KILL_ENABLE : 0u);
     return true;
 }
 
@@ -163,6 +166,11 @@ bool gx2_shader_selftest(void)
     if (pr.cb_shader_control != 0x00000001u) return false;
     if (pr.db_shader_control != 0x00000010u) return false;
     if (pr.spi_input_z != 0x00000000u) return false;
+
+    ps.exports_depth = true;
+    if (!gx2_ps_regs(&pr, &ps)) return false;
+    if (pr.sq_pgm_exports_ps != 0x00000003u || pr.db_shader_control != 0x00000001u)
+        return false;
 
     return true;
 }
