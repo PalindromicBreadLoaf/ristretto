@@ -3,1451 +3,2300 @@
 
 #include "cpu/ppc_xlate.h"
 
-#include "audio/wii_audio.h"
+#include "cpu/guest_clock.h"
 #include "cpu/ppc_decode.h"
-#include "cpu/ppc_interp.h"
-#include "gpu/gx_fifo.h"
 #include "ios/ios_ipc.h"
+#include "mem/wii_dirty.h"
 #include "mem/wii_memory.h"
 #include "mem/wii_mmio.h"
-#include "mem/wii_vi.h"
 
 #include <coreinit/cache.h>
 #include <coreinit/codegen.h>
-#include <coreinit/core.h>
-#include <coreinit/interrupts.h>
+#include <coreinit/exception.h>
+#include <coreinit/memorymap.h>
+#include <coreinit/semaphore.h>
 #include <coreinit/thread.h>
+#include <coreinit/time.h>
 #include <whb/log.h>
 
 #include <malloc.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
-// The guest context is swapped into the real register file for the duration of a
-// block, so its field offsets are baked into the emitted load/store displacements.
-_Static_assert(offsetof(PpcContext, gpr) == 0,   "gpr at 0");
-_Static_assert(offsetof(PpcContext, fpr) == 128, "fpr at 128");
-_Static_assert(offsetof(PpcContext, cr)  == 384, "cr at 384");
-_Static_assert(offsetof(PpcContext, xer) == 388, "xer at 388");
-_Static_assert(offsetof(PpcContext, lr)  == 392, "lr at 392");
-_Static_assert(offsetof(PpcContext, ctr) == 396, "ctr at 396");
+// Generated code keeps every guest register in the host register of the same
+// number except for the ones below.
+#define R_CYCLES  2u
+#define R_CTX     13u
+#define SCRATCH0  14u
+#define SCRATCHES 4u
+#define CR_HOST   4u
+#define CR_HOST_MASK 0x0000F000u
 
-#define CTX_G(i)  ((int32_t)((i) * 4))
-#define CTX_F(i)  ((int32_t)(128 + (i) * 8))
-#define CTX_CR    384
-#define CTX_XER   388
-#define CTX_LR    392
-#define CTX_CTR   396
-
-// r30/r31 are reserved by the prologue/epilogue.
-#define REG_WINDOW 30
-#define REG_SCRATCH 31
-
-#define PPC_MSR_EE               0x00008000u
-#define PPC_MSR_PR               0x00004000u
 #define PPC_EXTERNAL_VECTOR      0x80000500u
 #define PPC_PROGRAM_VECTOR       0x80000700u
+#define PPC_FP_VECTOR            0x80000800u
 #define PPC_DECREMENTER_VECTOR   0x80000900u
+#define PPC_SYSCALL_VECTOR       0x80000C00u
+#define VECTORS_END              0x00003000u
 
-// Host non-volatile state saved across a block.
-// r13..r31 and f14..f31 are the EABI non-volatiles
-// r1 (SP) and r2 are dedicated
-// CR2..4 and LR are non-volatile.
+#define SPR_XER  1u
+#define SPR_LR   8u
+#define SPR_CTR  9u
+#define SPR_UGQR0 896u  // Espresso's user-mode view of GQR0-7
+
+typedef enum {
+    EXIT_DISPATCH = 1,  // continue at pc
+    EXIT_LINK,          // continue at pc and patch the branch that got here
+    EXIT_INTERP,        // interpret the instruction at pc and resume in place
+    EXIT_IDLE,          // pc heads a loop only an event can end
+    EXIT_FP,            // the instruction at pc needs the disabled FPU
+    EXIT_FAULT,         // a memory access hit an unmapped host address
+    EXIT_RFI,           // continue at pc and remember where its code starts
+} ExitReason;
+
+#define RFI_TARGETS 64u
+#define MAP_WIDE    1u
+
 typedef struct {
-    uint32_t lr;
-    uint32_t r1;
-    uint32_t r2;
-    uint32_t cr;
-    uint32_t gpr[19];   // r13..r31
-    double   fpr[18];   // f14..f31
-} HostSave;
+    PpcContext c;
+    uint32_t cr_host;       // guest value of the CR field lent to the translator
+    uint32_t cycles;        // remaining cycle budget
+    uint32_t target;
+    uint32_t resume;
+    uint32_t lr_host;
+    uint32_t ctr_host, ctr_guest;
+    uint32_t small_base[2];  // host addresses equivalent to r2 and r13
+    uint32_t reason;
+    uint32_t wgp_ptr;
+    uint32_t dirty_page;    // address of g_wii_dirty.page
+    uint32_t irq_hint;      // an interrupt is waiting for the guest to set MSR[EE]
+    uint32_t timebase_end;
+    uint32_t timebase_upper;
+    uint64_t wgp_slot;
+    uint32_t host_lr;
+    uint32_t host_r1;
+    uint32_t host_r2;
+    uint32_t host_cr;
+    uint32_t host_gpr[19];  // r13-r31
+    uint32_t host_gqr[8];
+    double   host_fpr[18];  // f14-f31
+    double   host_fpscr;
+    double   guest_fpscr;
+    struct { uint32_t pc, pad; } rfi[RFI_TARGETS];   // where C enters recent rfi targets
+} JitState;
 
-static HostSave s_host_save __attribute__((aligned(16)));
+_Static_assert(sizeof(JitState) < 0x8000, "context reachable by D-form offsets");
 
-#define HS_LR   offsetof(HostSave, lr)
-#define HS_R1   offsetof(HostSave, r1)
-#define HS_R2   offsetof(HostSave, r2)
-#define HS_CR   offsetof(HostSave, cr)
-#define HS_G(r) (offsetof(HostSave, gpr) + ((r) - 13) * 4)
-#define HS_F(f) (offsetof(HostSave, fpr) + ((f) - 14) * 8)
+static JitState s_jit __attribute__((aligned(32)));
 
-// Instruction encoders
-static inline uint32_t enc_d(uint32_t op, uint32_t ds, uint32_t a, int32_t disp) {
-    return (op << 26) | ((ds & 31) << 21) | ((a & 31) << 16) | ((uint32_t)disp & 0xFFFF);
+#define OFF(field)   ((int32_t)offsetof(JitState, field))
+#define OFF_GPR(r)   (OFF(c.gpr) + (int32_t)(r) * 4)
+
+static uint32_t enc_d(uint32_t op, uint32_t d, uint32_t a, int32_t imm) {
+    return (op << 26) | (d << 21) | (a << 16) | ((uint32_t)imm & 0xFFFFu);
 }
-static inline uint32_t enc_x(uint32_t op, uint32_t d, uint32_t a, uint32_t b, uint32_t xo) {
-    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | (xo << 1);
+static uint32_t enc_x(uint32_t op, uint32_t d, uint32_t a, uint32_t b, uint32_t xo) {
+    return (op << 26) | (d << 21) | (a << 16) | (b << 11) | (xo << 1);
 }
-static inline uint32_t enc_ori(uint32_t a, uint32_t s, uint32_t imm) {
-    return (24u << 26) | ((s & 31) << 21) | ((a & 31) << 16) | (imm & 0xFFFF);
+static uint32_t enc_spr(uint32_t xo, uint32_t reg, uint32_t spr) {
+    return enc_x(31, reg, spr & 31u, spr >> 5, xo);
 }
-static inline uint32_t op_lis(uint32_t d, uint32_t hi)      { return enc_d(15, d, 0, (int32_t)(hi & 0xFFFF)); }
-static inline uint32_t op_addi(uint32_t d, uint32_t a, int32_t s) { return enc_d(14, d, a, s); }
-static inline uint32_t op_lwz(uint32_t d, uint32_t a, int32_t o)  { return enc_d(32, d, a, o); }
-static inline uint32_t op_stw(uint32_t s, uint32_t a, int32_t o)  { return enc_d(36, s, a, o); }
-static inline uint32_t op_lfd(uint32_t d, uint32_t a, int32_t o)  { return enc_d(50, d, a, o); }
-static inline uint32_t op_stfd(uint32_t s, uint32_t a, int32_t o) { return enc_d(54, s, a, o); }
-static inline uint32_t op_mflr(uint32_t d)  { return 0x7C0802A6u | ((d & 31) << 21); }
-static inline uint32_t op_mtlr(uint32_t s)  { return 0x7C0803A6u | ((s & 31) << 21); }
-static inline uint32_t op_mfcr(uint32_t d)  { return 0x7C000026u | ((d & 31) << 21); }
-static inline uint32_t op_mtcr(uint32_t s)  { return 0x7C0FF120u | ((s & 31) << 21); }  // mtcrf 0xFF
-static inline uint32_t op_mfctr(uint32_t d) { return 0x7C0902A6u | ((d & 31) << 21); }
-static inline uint32_t op_mtctr(uint32_t s) { return 0x7C0903A6u | ((s & 31) << 21); }
-static inline uint32_t op_mfxer(uint32_t d) { return 0x7C0102A6u | ((d & 31) << 21); }
-static inline uint32_t op_mtxer(uint32_t s) { return 0x7C0103A6u | ((s & 31) << 21); }
-static inline uint32_t op_mr(uint32_t a, uint32_t s) { return enc_x(31, s, a, s, 444); }
-// rlwinm rSCRATCH, rSCRATCH, 0, 3, 31  == mask off the top 3 alias bits
-#define OP_MASK_ALIAS 0x57FF00FEu
+static uint32_t op_addi(uint32_t d, uint32_t a, int32_t i)  { return enc_d(14, d, a, i); }
+static uint32_t op_lis(uint32_t d, uint32_t hi)             { return enc_d(15, d, 0, (int32_t)hi); }
+static uint32_t op_ori(uint32_t a, uint32_t s, uint32_t i)  { return enc_d(24, s, a, (int32_t)i); }
+static uint32_t op_oris(uint32_t a, uint32_t s, uint32_t i) { return enc_d(25, s, a, (int32_t)i); }
+static uint32_t op_lwz(uint32_t d, uint32_t a, int32_t o)   { return enc_d(32, d, a, o); }
+static uint32_t op_stw(uint32_t s, uint32_t a, int32_t o)   { return enc_d(36, s, a, o); }
+static uint32_t op_lfd(uint32_t d, uint32_t a, int32_t o)   { return enc_d(50, d, a, o); }
+static uint32_t op_stfd(uint32_t s, uint32_t a, int32_t o)  { return enc_d(54, s, a, o); }
+static uint32_t op_add(uint32_t d, uint32_t a, uint32_t b)  { return enc_x(31, d, a, b, 266); }
+static uint32_t op_mr(uint32_t a, uint32_t s)               { return enc_x(31, s, a, s, 444); }
+static uint32_t op_mfspr(uint32_t d, uint32_t spr)          { return enc_spr(339, d, spr); }
+static uint32_t op_mtspr(uint32_t spr, uint32_t s)          { return enc_spr(467, s, spr); }
+static uint32_t op_rlwinm(uint32_t a, uint32_t s, uint32_t sh, uint32_t mb, uint32_t me) {
+    return (21u << 26) | (s << 21) | (a << 16) | (sh << 11) | (mb << 6) | (me << 1);
+}
+static uint32_t op_cmpwi(uint32_t a, int32_t imm)           { return enc_d(11, CR_HOST << 2, a, imm); }
+static uint32_t op_b(int32_t disp)                          { return 0x48000000u | ((uint32_t)disp & 0x03FFFFFCu); }
+// Conditional skip over the next `words` instructions.
+static uint32_t op_skip_if(uint32_t bit, bool set, uint32_t words) {
+    return (16u << 26) | ((set ? 12u : 4u) << 21) | ((CR_HOST * 4u + bit) << 16) | ((words + 1u) * 4u);
+}
+#define CR_LT 0u
+#define CR_EQ 2u
+#define OP_BLR   0x4E800020u
+#define OP_ISYNC 0x4C00012Cu
+#define OP_MFCR(d)  (0x7C000026u | ((d) << 21))
+#define OP_MTCR(s)  (0x7C0FF120u | ((s) << 21))
+#define OP_MFFS(d)  (0xFC00048Eu | ((d) << 21))
+#define OP_MTFSF(b) (0xFDFE058Eu | ((b) << 11))
+#define OP_PS_MERGE00(d, a, b) enc_x(4, d, a, b, 528)
+#define OP_PS_MERGE11(d, a, b) enc_x(4, d, a, b, 624)
 
-#define BLK_MAX 8192
-static uint32_t s_code[BLK_MAX];
+#define CODE_MAX 8192u
+static uint32_t s_code[CODE_MAX];
 static uint32_t s_len;
 
-static bool emit(uint32_t word) {
-    if (s_len >= BLK_MAX)
+static void emit(uint32_t word) {
+    if (s_len < CODE_MAX)
+        s_code[s_len] = word;
+    ++s_len;
+}
+static void emit_imm32(uint32_t reg, uint32_t value) {
+    emit(op_lis(reg, value >> 16));
+    if (value & 0xFFFFu)
+        emit(op_ori(reg, reg, value & 0xFFFFu));
+}
+
+// Codegen area
+static uint8_t *s_area;
+static uint32_t s_area_size;
+static uint32_t s_bump, s_blocks_start;
+static uint32_t s_cold_bump, s_cold_start;
+static uint32_t s_stub_enter, s_stub_rfi, s_stub_dispatch, s_stub_link, s_stub_interp, s_stub_idle,
+                s_stub_fp, s_stub_fault;
+
+typedef struct {
+    uint32_t pc;
+    uint32_t host;       // offset in the codegen area
+    uint32_t pad;        // offset of the way in from C
+    uint32_t host_end;
+    uint32_t map;        // first instruction in the host-to-guest map
+    uint32_t count;
+} Block;
+
+#define BLOCK_CAP 0x20000u
+#define MAP_CAP   0x200000u
+typedef struct { uint32_t pc; uint32_t host; } MapEntry;
+static Block    *s_blocks;
+static uint32_t  s_block_count;
+static MapEntry *s_map;
+static uint32_t  s_map_count;
+
+#define JUMP_WINDOW 0xA8000000u
+#define JUMP_MASK   0x1FFFFFFCu
+static const struct { uint32_t phys, size; } kJumpBanks[2] = {
+    {WII_MEM1_PHYS, WII_MEM1_SIZE}, {WII_MEM2_PHYS, WII_MEM2_SIZE},
+};
+static uint32_t *s_jump_backing[2];
+static bool      s_ready;
+static uint8_t  *s_code_lines;       // one bit per 32-byte MEM1/MEM2 line holding translated code
+static uint8_t  *s_hardware_sites;   // one bit per guest word known to touch hardware
+static uint8_t  *s_wide_sites;       // one bit per guest word needing a full address translation
+#define PHYS_LINES ((WII_MEM2_PHYS + WII_MEM2_SIZE) >> 5)
+static uint32_t s_generation;
+
+static PpcXlateSession s_session;
+static PpcXlateResult  s_status;
+static uint32_t s_stop_pc;
+static uint64_t s_max_cycles;
+
+#define PAD_CAP 4096u
+static struct { uint32_t host, pad; } s_pads[PAD_CAP];   // recently used Block.pad values
+
+static uint32_t *jump_slot(uint32_t pc) {
+    const uint32_t phys = pc & JUMP_MASK;
+    for (uint32_t i = 0; i < 2u; ++i)
+        if (phys - kJumpBanks[i].phys < kJumpBanks[i].size)
+            return (uint32_t *)(uintptr_t)(JUMP_WINDOW + phys);
+    return NULL;
+}
+
+static uint32_t area_addr(uint32_t offset) { return (uint32_t)(uintptr_t)s_area + offset; }
+
+static bool commit_pair(uint32_t a, const uint32_t *a_code, uint32_t a_words, uint32_t b,
+                        const uint32_t *b_code, uint32_t b_words) {
+    if (!OSSwitchSecCodeGenMode(CODEGEN_RW_))
         return false;
-    s_code[s_len++] = word;
-    return true;
-}
-static bool emit_imm32(uint32_t reg, uint32_t val) {
-    return emit(op_lis(reg, val >> 16)) && emit(enc_ori(reg, reg, val & 0xFFFF));
-}
-
-static bool emit_prologue(uint32_t ctx_addr) {
-    bool ok = true;
-    // Save host non-volatiles.
-    ok &= emit(op_mflr(0));
-    ok &= emit(op_mr(12, REG_SCRATCH));
-    ok &= emit_imm32(REG_SCRATCH, (uint32_t)(uintptr_t)&s_host_save);
-    ok &= emit(op_stw(12, REG_SCRATCH, HS_G(31)));
-    ok &= emit(op_stw(0,  REG_SCRATCH, HS_LR));
-    ok &= emit(op_stw(1,  REG_SCRATCH, HS_R1));
-    ok &= emit(op_stw(2,  REG_SCRATCH, HS_R2));
-    for (uint32_t r = 13; r <= 30; ++r)
-        ok &= emit(op_stw(r, REG_SCRATCH, HS_G(r)));
-    ok &= emit(op_mfcr(0));
-    ok &= emit(op_stw(0, REG_SCRATCH, HS_CR));
-    for (uint32_t f = 14; f <= 31; ++f)
-        ok &= emit(op_stfd(f, REG_SCRATCH, HS_F(f)));
-
-    // Load the guest context into the register file.
-    ok &= emit_imm32(REG_SCRATCH, ctx_addr);
-    ok &= emit(op_lwz(0, REG_SCRATCH, CTX_XER)); ok &= emit(op_mtxer(0));
-    ok &= emit(op_lwz(0, REG_SCRATCH, CTX_CR));  ok &= emit(op_mtcr(0));
-    ok &= emit(op_lwz(0, REG_SCRATCH, CTX_LR));  ok &= emit(op_mtlr(0));
-    ok &= emit(op_lwz(0, REG_SCRATCH, CTX_CTR)); ok &= emit(op_mtctr(0));
-    for (uint32_t f = 0; f < 32; ++f)
-        ok &= emit(op_lfd(f, REG_SCRATCH, CTX_F(f)));
-    for (uint32_t r = 0; r <= 29; ++r)
-        ok &= emit(op_lwz(r, REG_SCRATCH, CTX_G(r)));
-
-    ok &= emit_imm32(REG_WINDOW, (uint32_t)(uintptr_t)wii_mem_fastmem_window());
-    return ok;
-}
-
-static bool emit_epilogue(uint32_t ctx_addr) {
-    bool ok = true;
-    // Store the guest results back.
-    ok &= emit_imm32(REG_SCRATCH, ctx_addr);
-    for (uint32_t r = 0; r <= 29; ++r)
-        ok &= emit(op_stw(r, REG_SCRATCH, CTX_G(r)));
-    for (uint32_t f = 0; f < 32; ++f)
-        ok &= emit(op_stfd(f, REG_SCRATCH, CTX_F(f)));
-    ok &= emit(op_mfxer(0)); ok &= emit(op_stw(0, REG_SCRATCH, CTX_XER));
-    ok &= emit(op_mfcr(0));  ok &= emit(op_stw(0, REG_SCRATCH, CTX_CR));
-    ok &= emit(op_mflr(0));  ok &= emit(op_stw(0, REG_SCRATCH, CTX_LR));
-    ok &= emit(op_mfctr(0)); ok &= emit(op_stw(0, REG_SCRATCH, CTX_CTR));
-
-    // Restore host non-volatiles.
-    ok &= emit_imm32(REG_SCRATCH, (uint32_t)(uintptr_t)&s_host_save);
-    ok &= emit(op_lwz(1, REG_SCRATCH, HS_R1));
-    ok &= emit(op_lwz(2, REG_SCRATCH, HS_R2));
-    for (uint32_t r = 13; r <= 30; ++r)
-        ok &= emit(op_lwz(r, REG_SCRATCH, HS_G(r)));
-    ok &= emit(op_lwz(0, REG_SCRATCH, HS_CR)); ok &= emit(op_mtcr(0));
-    for (uint32_t f = 14; f <= 31; ++f)
-        ok &= emit(op_lfd(f, REG_SCRATCH, HS_F(f)));
-    ok &= emit(op_lwz(0, REG_SCRATCH, HS_LR)); ok &= emit(op_mtlr(0));
-    ok &= emit(op_lwz(REG_SCRATCH, REG_SCRATCH, HS_G(31)));
-    ok &= emit(0x4E800020u);   // blr
-    return ok;
-}
-
-static bool gpr_reserved(uint8_t r) { return r == REG_WINDOW || r == REG_SCRATCH; }
-
-static bool alu_uses_reserved_gpr(const PpcInst *in) {
-    return gpr_reserved(in->rd) || gpr_reserved(in->ra) ||
-           (in->primary == 31 && gpr_reserved(in->rb));
-}
-
-static bool cache_noop(const PpcInst *in) {
-    if (in->primary != 31)
-        return false;
-    switch (in->xo) {
-    case 54: case 86: case 246: case 278: case 470: case 758:
-        return true;
-    default:
-        return false;
+    memcpy(s_area + a, a_code, a_words * 4u);
+    DCFlushRange(s_area + a, a_words * 4u);
+    if (b_words) {
+        memcpy(s_area + b, b_code, b_words * 4u);
+        DCFlushRange(s_area + b, b_words * 4u);
     }
-}
-
-// Rewrite one D-form load/store so its EA resolves onto the fastmem window
-static bool emit_mem(const PpcInst *in) {
-    if (in->mem_indexed || in->mem_size == 0)
+    if (!OSSwitchSecCodeGenMode(CODEGEN_R_X))
         return false;
-    if (gpr_reserved(in->ra) || (!in->is_fp_mem && gpr_reserved(in->rd)))
-        return false;
-
-    uint32_t xo;
-    if (in->class == PPC_CLASS_LOAD) {
-        if (in->is_fp_mem)        xo = (in->mem_size == 8) ? 599 : 535;   // lfdx / lfsx
-        else if (in->mem_size == 1) xo = 87;                              // lbzx
-        else if (in->mem_size == 2) xo = (in->primary == 42) ? 343 : 279; // lhax / lhzx
-        else                        xo = 23;                              // lwzx
-    } else {
-        if (in->is_fp_mem)        xo = (in->mem_size == 8) ? 727 : 663;   // stfdx / stfsx
-        else if (in->mem_size == 1) xo = 215;                             // stbx
-        else if (in->mem_size == 2) xo = 407;                             // sthx
-        else                        xo = 151;                             // stwx
-    }
-
-    bool ok = true;
-    ok &= emit(op_addi(REG_SCRATCH, in->ra, in->imm & 0xFFFF));
-    ok &= emit(OP_MASK_ALIAS);
-    ok &= emit(enc_x(31, in->rd, REG_WINDOW, REG_SCRATCH, xo));
-    if (in->mem_update)
-        ok &= emit(op_addi(in->ra, in->ra, in->imm & 0xFFFF));
-    return ok;
-}
-
-static bool emit_dcbz(const PpcInst *in) {
-    if (gpr_reserved(in->ra) || gpr_reserved(in->rb))
-        return false;
-
-    bool ok = true;
-    if (in->ra == 0)
-        ok &= emit(op_mr(REG_SCRATCH, in->rb));
-    else
-        ok &= emit(enc_x(31, REG_SCRATCH, in->ra, in->rb, 266));  // add scratch, rA, rB
-    ok &= emit(OP_MASK_ALIAS);
-    ok &= emit(enc_x(31, 0, REG_WINDOW, REG_SCRATCH, 1014));      // dcbz window, scratch
-    return ok;
-}
-
-static PpcXlateResult emit_block(const uint32_t *guest, uint32_t count) {
-    for (uint32_t i = 0; i < count; ++i) {
-        PpcInst in;
-        if (!ppc_decode(guest[i], &in))
-            return PPC_XLATE_UNSUPPORTED;
-
-        switch (in.class) {
-        case PPC_CLASS_ALU:
-            if (alu_uses_reserved_gpr(&in))
-                return PPC_XLATE_UNSUPPORTED;
-            if (!emit(guest[i]))
-                return PPC_XLATE_ERROR;
-            break;
-        case PPC_CLASS_FP:
-            if (!emit(guest[i]))   // FP operands index FPRs
-                return PPC_XLATE_ERROR;
-            break;
-        case PPC_CLASS_LOAD:
-        case PPC_CLASS_STORE:
-            if (!emit_mem(&in))
-                return PPC_XLATE_UNSUPPORTED;
-            break;
-        case PPC_CLASS_SYSTEM:
-            if (in.xo == 1014) {
-                if (!emit_dcbz(&in))
-                    return PPC_XLATE_UNSUPPORTED;
-            } else if (!cache_noop(&in)) {
-                return PPC_XLATE_UNSUPPORTED;
-            }
-            break;
-        default:
-            return PPC_XLATE_UNSUPPORTED;   // branch / system / paired-single
-        }
-    }
-    return PPC_XLATE_OK;
-}
-
-// Codegen drive
-
-static void          *s_area;
-static uint32_t       s_area_size;
-static PpcXlateResult s_run_status;
-
-// Copy `words` of translated code into the codegen area at `dst`.
-static bool codegen_commit(void *dst, const uint32_t *code, uint32_t words) {
-    uint32_t bytes = words * 4;
-    if (!OSSwitchSecCodeGenMode(CODEGEN_RW_)) {
-        WHBLogPrint("cpu_xlate: CODEGEN_RW_ failed");
-        return false;
-    }
-    memcpy(dst, code, bytes);
-    DCFlushRange(dst, bytes);
-    if (!OSSwitchSecCodeGenMode(CODEGEN_R_X)) {
-        WHBLogPrint("cpu_xlate: CODEGEN_R_X failed");
-        return false;
-    }
-    ICInvalidateRange(dst, bytes);
+    ICInvalidateRange(s_area + a, a_words * 4u);
+    if (b_words)
+        ICInvalidateRange(s_area + b, b_words * 4u);
     __asm__ volatile("isync");
     return true;
 }
 
-static int xlateThreadEntry(int argc, const char **argv) {
-    (void)argc; (void)argv;
-    if (!codegen_commit(s_area, s_code, s_len)) {
-        s_run_status = PPC_XLATE_ERROR;
+static bool commit(uint32_t offset, const uint32_t *code, uint32_t words) {
+    return commit_pair(offset, code, words, 0, NULL, 0);
+}
+
+static void emit_branch_to(uint32_t from_base, uint32_t target, bool link) {
+    emit(op_b((int32_t)(target - (from_base + s_len * 4u))) | (link ? 1u : 0u));
+}
+
+static bool lives_in_host(uint32_t r) {
+    return r != R_CYCLES && r != R_CTX && (r < SCRATCH0 || r >= SCRATCH0 + SCRATCHES);
+}
+
+static void emit_stubs(void) {
+    const uint32_t S0 = SCRATCH0, S1 = SCRATCH0 + 1u;
+    s_len = 0;
+
+    s_stub_enter = area_addr(0);
+    emit(op_mfspr(0, SPR_LR));
+    emit(op_stw(0, 3, OFF(host_lr)));
+    emit(op_stw(1, 3, OFF(host_r1)));
+    emit(op_stw(2, 3, OFF(host_r2)));
+    emit(OP_MFCR(0));
+    emit(op_stw(0, 3, OFF(host_cr)));
+    for (uint32_t r = 13; r < 32; ++r)
+        emit(op_stw(r, 3, OFF(host_gpr) + (int32_t)(r - 13u) * 4));
+    emit(op_mr(R_CTX, 3));
+    for (uint32_t f = 14; f < 32; ++f)
+        emit(op_stfd(f, R_CTX, OFF(host_fpr) + (int32_t)(f - 14u) * 8));
+    emit(OP_MFFS(0));
+    emit(op_stfd(0, R_CTX, OFF(host_fpscr)));
+    emit(op_lfd(0, R_CTX, OFF(guest_fpscr)));
+    emit(OP_MTFSF(0));
+    for (uint32_t i = 0; i < 8; ++i) {
+        emit(op_mfspr(0, SPR_UGQR0 + i));
+        emit(op_stw(0, R_CTX, OFF(host_gqr) + (int32_t)i * 4));
+        emit(op_lwz(0, R_CTX, OFF(c.gqr) + (int32_t)i * 4));
+        emit(op_mtspr(SPR_UGQR0 + i, 0));
+    }
+    emit(OP_ISYNC);
+    for (uint32_t f = 0; f < 32; ++f) {
+        emit(op_lfd(f, R_CTX, OFF(c.ps1) + (int32_t)f * 8));
+        emit(OP_PS_MERGE00(f, f, f));
+        emit(op_lfd(f, R_CTX, OFF(c.fpr) + (int32_t)f * 8));
+    }
+    emit(op_lwz(S0, R_CTX, OFF(c.cr)));
+    emit(op_stw(S0, R_CTX, OFF(cr_host)));
+    emit(OP_MTCR(S0));
+    emit(op_lwz(S0, R_CTX, OFF(c.xer)));
+    emit(op_mtspr(SPR_XER, S0));
+    emit(op_lwz(S0, R_CTX, OFF(c.ctr)));
+    emit(op_mtspr(SPR_CTR, S0));
+    emit(op_lwz(S0, R_CTX, OFF(target)));
+    emit(op_mtspr(SPR_LR, S0));
+    emit(op_lwz(R_CYCLES, R_CTX, OFF(cycles)));
+    for (uint32_t r = 0; r < 32; ++r)
+        if (lives_in_host(r))
+            emit(op_lwz(r, R_CTX, OFF_GPR(r)));
+    emit(OP_BLR);
+
+    const uint32_t common = s_len * 4u;
+    emit(op_stw(S0, R_CTX, OFF(reason)));
+    emit(op_stw(R_CYCLES, R_CTX, OFF(cycles)));
+    for (uint32_t r = 0; r < 32; ++r)
+        if (lives_in_host(r))
+            emit(op_stw(r, R_CTX, OFF_GPR(r)));
+    emit(OP_MFCR(S0));
+    emit(op_lwz(S1, R_CTX, OFF(cr_host)));
+    emit((20u << 26) | (S1 << 21) | (S0 << 16) | (16u << 6) | (19u << 1));
+    emit(op_stw(S0, R_CTX, OFF(c.cr)));
+    emit(op_mfspr(S0, SPR_XER));
+    emit(op_stw(S0, R_CTX, OFF(c.xer)));
+    emit(op_mfspr(S0, SPR_CTR));
+    emit(op_stw(S0, R_CTX, OFF(c.ctr)));
+    for (uint32_t f = 0; f < 32; ++f)
+        emit(op_stfd(f, R_CTX, OFF(c.fpr) + (int32_t)f * 8));
+    for (uint32_t f = 0; f < 32; ++f) {
+        emit(OP_PS_MERGE11(0, f, f));
+        emit(op_stfd(0, R_CTX, OFF(c.ps1) + (int32_t)f * 8));
+    }
+    emit(OP_MFFS(0));
+    emit(op_stfd(0, R_CTX, OFF(guest_fpscr)));
+    emit(op_lfd(0, R_CTX, OFF(host_fpscr)));
+    emit(OP_MTFSF(0));
+    for (uint32_t i = 0; i < 8; ++i) {
+        emit(op_lwz(0, R_CTX, OFF(host_gqr) + (int32_t)i * 4));
+        emit(op_mtspr(SPR_UGQR0 + i, 0));
+    }
+    emit(OP_ISYNC);
+    for (uint32_t f = 14; f < 32; ++f)
+        emit(op_lfd(f, R_CTX, OFF(host_fpr) + (int32_t)(f - 14u) * 8));
+    emit(op_lwz(0, R_CTX, OFF(host_cr)));
+    emit(OP_MTCR(0));
+    emit(op_lwz(0, R_CTX, OFF(host_lr)));
+    emit(op_mtspr(SPR_LR, 0));
+    emit(op_lwz(1, R_CTX, OFF(host_r1)));
+    emit(op_lwz(2, R_CTX, OFF(host_r2)));
+    for (uint32_t r = 14; r < 32; ++r)
+        emit(op_lwz(r, R_CTX, OFF(host_gpr) + (int32_t)(r - 13u) * 4));
+    emit(op_lwz(R_CTX, R_CTX, OFF(host_gpr)));
+    emit(OP_BLR);
+
+    static const struct { uint32_t *stub; uint32_t reason; bool link, pc; } exits[] = {
+        {&s_stub_dispatch, EXIT_DISPATCH, false, true}, {&s_stub_link, EXIT_LINK, true, true},
+        {&s_stub_interp, EXIT_INTERP, true, true},      {&s_stub_idle, EXIT_IDLE, false, true},
+        {&s_stub_fp, EXIT_FP, false, true},             {&s_stub_fault, EXIT_FAULT, false, false},
+        {&s_stub_rfi, EXIT_RFI, false, true},
+    };
+    for (uint32_t i = 0; i < sizeof exits / sizeof exits[0]; ++i) {
+        *exits[i].stub = area_addr(s_len * 4u);
+        if (exits[i].pc) {
+            emit(op_rlwinm(S0, S0, 0, 0, 29));
+            emit(op_stw(S0, R_CTX, OFF(c.pc)));
+        }
+        if (exits[i].link) {
+            emit(op_mfspr(S1, SPR_LR));
+            emit(op_stw(S1, R_CTX, OFF(resume)));
+        }
+        emit(op_addi(S0, 0, (int32_t)exits[i].reason));
+        emit_branch_to(0, common, false);
+    }
+}
+
+void ppc_xlate_invalidate_cache(void) {
+    if (!s_ready)
+        return;
+    for (uint32_t i = 0; i < s_block_count; ++i) {
+        uint32_t *slot = jump_slot(s_blocks[i].pc);
+        if (slot)
+            *slot = s_stub_dispatch;
+    }
+    memset(s_code_lines, 0, PHYS_LINES / 8u);
+    memset(s_hardware_sites, 0, PHYS_LINES);
+    memset(s_wide_sites, 0, PHYS_LINES);
+    s_block_count = 0;
+    s_map_count = 0;
+    s_bump = s_blocks_start;
+    s_cold_bump = s_cold_start;
+    memset(s_pads, 0, sizeof s_pads);
+    for (uint32_t i = 0; i < RFI_TARGETS; ++i)
+        s_jit.rfi[i].pc = 1u;
+    ++s_generation;
+}
+
+static bool map_jump_bank(uint32_t index) {
+    const uint32_t host = JUMP_WINDOW + kJumpBanks[index].phys, size = kJumpBanks[index].size;
+    uint32_t *backing = memalign(OS_PAGE_SIZE, size);
+    if (!backing)
+        return false;
+    for (uint32_t i = 0; i < size / 4u; ++i)
+        backing[i] = s_stub_dispatch;
+    DCFlushRange(backing, size);
+    const bool reserved = OSAllocVirtAddr(host, size, OS_PAGE_SIZE) == host;
+    if (!reserved || !OSMapMemory(host, OSEffectiveToPhysical((uint32_t)(uintptr_t)backing), size,
+                                  OS_MAP_MEMORY_READ_WRITE)) {
+        WHBLogPrintf("cpu_xlate: cannot map the jump table at 0x%08X", host);
+        if (reserved)
+            OSFreeVirtAddr(host, size);
+        free(backing);
+        return false;
+    }
+    s_jump_backing[index] = backing;
+    return true;
+}
+
+static bool translator_init(void) {
+    if (s_ready)
+        return true;
+    if (!wii_mem_mapped())
+        return false;
+    void *area;
+    OSGetCodegenVirtAddrRange(&area, &s_area_size);
+    s_area = area;
+    if (!s_area || s_area_size < 0x100000u)
+        return false;
+
+    s_blocks = malloc(BLOCK_CAP * sizeof *s_blocks);
+    s_map = malloc(MAP_CAP * sizeof *s_map);
+    s_code_lines = calloc(1, PHYS_LINES / 8u);
+    s_hardware_sites = calloc(1, PHYS_LINES);
+    s_wide_sites = calloc(1, PHYS_LINES);
+    if (!s_blocks || !s_map || !s_code_lines || !s_hardware_sites || !s_wide_sites)
+        return false;
+
+    emit_stubs();
+    if (!commit(0, s_code, s_len))
+        return false;
+    s_blocks_start = (s_len * 4u + 31u) & ~31u;
+    s_bump = s_blocks_start;
+    s_cold_bump = s_cold_start = (s_area_size / 8u * 5u) & ~31u;
+    s_ready = map_jump_bank(0) && map_jump_bank(1);
+    return s_ready;
+}
+
+static bool line_bit(uint32_t ea) {
+    const uint32_t line = (ea & WII_FASTMEM_MASK) >> 5;
+    return line < PHYS_LINES && (s_code_lines[line >> 3] & (1u << (line & 7u)));
+}
+
+static bool site_bit(const uint8_t *sites, uint32_t pc) {
+    const uint32_t word = (pc & WII_FASTMEM_MASK) >> 2;
+    return (word >> 3) < PHYS_LINES && (sites[word >> 3] & (1u << (word & 7u)));
+}
+
+static void mark_site(uint8_t *sites, uint32_t pc) {
+    const uint32_t word = (pc & WII_FASTMEM_MASK) >> 2;
+    if ((word >> 3) < PHYS_LINES)
+        sites[word >> 3] |= (uint8_t)(1u << (word & 7u));
+}
+
+static bool hardware_site(uint32_t pc) { return site_bit(s_hardware_sites, pc); }
+
+static bool wide_site(uint32_t pc) {
+    return (pc >> 29) != 4u || (pc & WII_FASTMEM_MASK) < VECTORS_END || site_bit(s_wide_sites, pc);
+}
+
+#define BLOCK_INSTS 192u
+#define SIDE_EXITS  64u
+#define COLD_EXITS  512u
+
+typedef enum { COLD_DISPATCH, COLD_IDLE, COLD_FP, COLD_LINK, COLD_CALL } ColdKind;
+
+// One translation is a run of blocks
+static struct {
+    uint32_t base;          // host address of s_code[0]
+    uint32_t start_pc;      // of the current block
+    uint32_t entry;         // word index
+    uint32_t first;         // index of its first guest instruction
+    uint32_t first_side;
+    uint32_t count;         // guest instructions emitted so far
+    int8_t   base_of[SCRATCHES];  // guest register whose host address a scratch holds
+    uint32_t used[SCRATCHES];
+    uint32_t clock;
+    uint32_t pinned;
+    uint32_t written;       // guest registers modified since block entry
+    uint32_t known;         // guest registers holding the constant in value[]
+    uint32_t value[32];
+    bool     ctr_written;
+    bool     fp_checked;
+    bool     idle_loop;
+    uint32_t handler_return;      // where the system call handler being followed returns
+    struct { uint32_t at, target, unspent, pc; bool to_lr, idle; } side[SIDE_EXITS];
+    uint32_t sides;
+    struct { uint32_t at, target; ColdKind kind; } cold[COLD_EXITS];
+    uint32_t colds;
+} B;
+
+static void forget_bases(void) {
+    for (uint32_t i = 0; i < SCRATCHES; ++i)
+        B.base_of[i] = -1;
+}
+
+static uint32_t scratch(void) {
+    uint32_t best = SCRATCHES;
+    for (uint32_t i = 0; i < SCRATCHES; ++i) {
+        if (B.pinned & (1u << i))
+            continue;
+        if (B.base_of[i] < 0) { best = i; break; }
+        if (best == SCRATCHES || B.used[i] < B.used[best])
+            best = i;
+    }
+    B.base_of[best] = -1;
+    B.pinned |= 1u << best;
+    return SCRATCH0 + best;
+}
+
+static uint32_t read_gpr(uint32_t r) {
+    if (lives_in_host(r))
+        return r;
+    const uint32_t s = scratch();
+    emit(op_lwz(s, R_CTX, OFF_GPR(r)));
+    return s;
+}
+
+static void gpr_written(uint32_t r) {
+    for (uint32_t i = 0; i < SCRATCHES; ++i)
+        if (B.base_of[i] == (int8_t)r)
+            B.base_of[i] = -1;
+    B.written |= 1u << r;
+    B.known &= ~(1u << r);
+}
+
+static uint32_t write_target(uint32_t r) { return lives_in_host(r) ? r : scratch(); }
+static void write_gpr(uint32_t r, uint32_t host);
+
+static void emit_wide_address(uint32_t dst, uint32_t src) {
+    const uint32_t fold = 29u << 11 | 5u << 6 | 5u << 1;
+    if (dst != src) {
+        emit(op_rlwinm(dst, src, 0, 3, 31));
+        emit(20u << 26 | src << 21 | dst << 16 | fold);     // rlwimi
+    } else {
+        emit(20u << 26 | dst << 21 | dst << 16 | fold);
+        emit(op_rlwinm(dst, dst, 0, 3, 31));
+    }
+    emit(enc_d(27, dst, dst, WII_HOST_XOR >> 16));          // xoris
+}
+
+static void emit_host_address(uint32_t dst, uint32_t src) {
+    emit(enc_d(27, src, dst, WII_CACHED_XOR >> 16));   // xoris
+}
+
+static void write_gpr(uint32_t r, uint32_t host) {
+    if (!lives_in_host(r))
+        emit(op_stw(host, R_CTX, OFF_GPR(r)));
+    if (r == R_CYCLES || r == R_CTX) {
+        emit_wide_address(host, host);
+        emit(op_stw(host, R_CTX, OFF(small_base) + (r == R_CTX ? 4 : 0)));
+    }
+    gpr_written(r);
+}
+
+// Host register holding the host address equivalent to guest register r.
+static uint32_t base_gpr(uint32_t r) {
+    for (uint32_t i = 0; i < SCRATCHES; ++i) {
+        if (B.base_of[i] == (int8_t)r) {
+            B.used[i] = ++B.clock;
+            B.pinned |= 1u << i;
+            return SCRATCH0 + i;
+        }
+    }
+    uint32_t s;
+    if (r == R_CYCLES || r == R_CTX) {
+        s = scratch();
+        emit(op_lwz(s, R_CTX, OFF(small_base) + (r == R_CTX ? 4 : 0)));
+    } else if (lives_in_host(r)) {
+        s = scratch();
+        emit_host_address(s, r);
+    } else {
+        s = read_gpr(r);
+        emit_host_address(s, s);
+    }
+    B.base_of[s - SCRATCH0] = (int8_t)r;
+    B.used[s - SCRATCH0] = ++B.clock;
+    return s;
+}
+
+static void emit_exit(uint32_t pc, uint32_t stub, bool link) {
+    emit_imm32(SCRATCH0, pc);
+    emit_branch_to(B.base, stub, link);
+}
+
+// Fill the next word with a branch to an exit that is emitted later.
+static void emit_cold(ColdKind kind, uint32_t target) {
+    B.cold[B.colds].at = s_len;
+    B.cold[B.colds].kind = kind;
+    B.cold[B.colds].target = target;
+    ++B.colds;
+    emit(0);
+}
+
+static void emit_reload_lr(void) {
+    emit(op_lwz(SCRATCH0, R_CTX, OFF(lr_host)));
+    emit(op_mtspr(SPR_LR, SCRATCH0));
+}
+
+// Interpret one instruction out of line.
+static void emit_interp(uint32_t pc) {
+    emit_exit(pc, s_stub_interp, true);
+    emit_reload_lr();
+    forget_bases();
+    B.known = 0;
+    B.written = 0xFFFFFFFFu;
+}
+
+static uint32_t find_host(uint32_t pc) {
+    const uint32_t *slot = jump_slot(pc);
+    return slot && *slot != s_stub_dispatch ? *slot : 0;
+}
+
+static void emit_budget_check(uint32_t skip) {
+    emit(op_cmpwi(R_CYCLES, 0));
+    emit(op_skip_if(CR_LT, false, skip));
+}
+
+static void emit_goto(uint32_t from_pc, uint32_t target, bool idle) {
+    if (idle || target == s_stop_pc) {
+        emit_cold(idle ? COLD_IDLE : COLD_DISPATCH, target);
+        return;
+    }
+    const uint32_t host = find_host(target);
+    if (target <= from_pc) {
+        emit(op_cmpwi(R_CYCLES, 0));
+        const int32_t disp = (int32_t)(host - (B.base + s_len * 4u));
+        if (host && disp >= -0x8000 && disp < 0x8000) {
+            emit(16u << 26 | 4u << 21 | (CR_HOST * 4u + CR_LT) << 16 | ((uint32_t)disp & 0xFFFCu));
+            emit_cold(COLD_DISPATCH, target);
+            return;
+        }
+        emit(op_skip_if(CR_LT, false, 1));
+        emit_cold(COLD_DISPATCH, target);
+    }
+    if (host)
+        emit_branch_to(B.base, host, false);
+    else
+        emit_cold(COLD_LINK, target);
+}
+
+static void emit_set_lr(uint32_t scratch_reg, uint32_t return_pc) {
+    emit_imm32(scratch_reg, return_pc);
+    emit(op_stw(scratch_reg, R_CTX, OFF(c.lr)));
+}
+
+static void emit_call(uint32_t pc, uint32_t target) {
+    emit_set_lr(SCRATCH0, pc + 4u);
+    const uint32_t host = target == s_stop_pc ? 0 : find_host(target);
+    if (host)
+        emit_branch_to(B.base, host, true);
+    else
+        emit_cold(target == s_stop_pc ? COLD_DISPATCH : COLD_CALL, target);
+}
+
+static void emit_return(void) {
+    emit(op_lwz(SCRATCH0, R_CTX, OFF(c.lr)));
+    emit(op_cmpwi(R_CYCLES, 0));
+    emit(19u << 26 | 4u << 21 | (CR_HOST * 4u + CR_LT) << 16 | 16u << 1);   // bgelr
+    emit_branch_to(B.base, s_stub_dispatch, false);
+}
+
+static void emit_read_ctr(uint32_t dst, uint32_t temp) {
+    emit(op_mfspr(dst, SPR_CTR));
+    if (B.ctr_written)
+        return;
+    emit(op_lwz(temp, R_CTX, OFF(ctr_host)));
+    emit(enc_x(31, CR_HOST << 2, dst, temp, 0));
+    emit(op_skip_if(CR_EQ, false, 1));
+    emit(op_lwz(dst, R_CTX, OFF(ctr_guest)));
+}
+
+// dst = host entry point for the guest address in src.
+static void emit_jump_lookup(uint32_t dst, uint32_t src) {
+    emit(op_rlwinm(dst, src, 0, 3, 29));
+    emit(op_oris(dst, dst, JUMP_WINDOW >> 16));
+    emit(op_lwz(dst, dst, 0));
+}
+
+// bcctr and bclrl.
+static void emit_indirect(uint32_t pc, bool to_lr, bool link) {
+    const uint32_t S0 = SCRATCH0, S1 = SCRATCH0 + 1u, S2 = SCRATCH0 + 2u;
+    if (to_lr) {
+        emit_read_ctr(S0, S1);
+        emit(op_stw(S0, R_CTX, OFF(ctr_guest)));
+        emit(op_lwz(S0, R_CTX, OFF(c.lr)));
+        emit(op_mfspr(S1, SPR_LR));
+    } else {
+        emit_read_ctr(S0, S1);
+        emit_jump_lookup(S1, S0);
+    }
+    if (link) {
+        emit_imm32(S2, pc + 4u);
+        emit(op_stw(S2, R_CTX, OFF(c.lr)));
+    }
+    if (!link) {
+        emit_budget_check(1);
+        emit_branch_to(B.base, s_stub_dispatch, false);
+    }
+    if (!to_lr)
+        emit(op_stw(S0, R_CTX, OFF(ctr_guest)));
+    emit(op_stw(S1, R_CTX, OFF(ctr_host)));
+    emit(op_mtspr(SPR_CTR, S1));
+    emit(0x4E800420u | (link ? 1u : 0u));
+}
+
+// Let C deliver a waiting interrupt if the MSR value in `msr` enables it.
+static void emit_interrupt_check(uint32_t msr, uint32_t temp, uint32_t next_pc) {
+    emit(op_lwz(temp, R_CTX, OFF(irq_hint)));
+    emit(op_rlwinm(msr, msr, 17, 31, 31));
+    emit(enc_x(31, msr, msr, temp, 28));  // and
+    emit(op_cmpwi(msr, 0));
+    emit(op_skip_if(CR_EQ, true, 1));
+    emit_cold(COLD_DISPATCH, next_pc);
+}
+
+static void emit_syscall(uint32_t pc) {
+    const uint32_t S0 = SCRATCH0, S1 = SCRATCH0 + 1u;
+    emit_imm32(S0, pc + 4u);
+    emit(op_stw(S0, R_CTX, OFF(c.srr0)));
+    emit(op_lwz(S0, R_CTX, OFF(c.msr)));
+    emit(op_stw(S0, R_CTX, OFF(c.srr1)));
+    emit_imm32(S1, PPC_MSR_EXCEPTION_CLEAR);
+    emit(enc_x(31, S0, S0, S1, 60));                 // andc
+    emit(op_stw(S0, R_CTX, OFF(c.msr)));
+}
+
+// Return from a handler that was translated in line..
+static void emit_inline_rfi(uint32_t target) {
+    const uint32_t S0 = SCRATCH0, S1 = SCRATCH0 + 1u;
+    emit(op_lwz(S0, R_CTX, OFF(c.srr1)));
+    emit(op_stw(S0, R_CTX, OFF(c.msr)));
+    emit_interrupt_check(S0, S1, target);
+}
+
+static void emit_rfi(void) {
+    const uint32_t S0 = SCRATCH0, S1 = SCRATCH0 + 1u, S2 = SCRATCH0 + 2u, S3 = SCRATCH0 + 3u;
+    emit(op_lwz(S0, R_CTX, OFF(c.srr1)));
+    emit(op_stw(S0, R_CTX, OFF(c.msr)));
+    emit(op_lwz(S1, R_CTX, OFF(irq_hint)));
+    emit(op_rlwinm(S0, S0, 17, 31, 31));             // MSR[EE]
+    emit(enc_x(31, S0, S0, S1, 28));                 // and
+    emit(op_lwz(S3, R_CTX, OFF(c.srr0)));
+    emit(op_rlwinm(S3, S3, 0, 0, 29));
+    emit(op_rlwinm(S1, S3, 1, 23, 28));              // word address modulo RFI_TARGETS
+    emit(op_add(S1, S1, R_CTX));
+    emit(op_lwz(S2, S1, OFF(rfi)));
+    emit(enc_x(31, S2, S2, S3, 316));                // xor
+    emit(enc_x(31, S2, S2, S0, 444));                // or
+    emit(op_rlwinm(S0, R_CYCLES, 0, 0, 0));
+    emit(enc_x(31, S2, S2, S0, 444));
+    emit(op_mr(S0, S3));
+    emit(op_cmpwi(S2, 0));
+    emit(op_skip_if(CR_EQ, true, 1));
+    emit_branch_to(B.base, s_stub_rfi, false);
+    emit(op_mfspr(S0, SPR_LR));
+    emit(op_stw(S0, R_CTX, OFF(lr_host)));
+    emit(op_lwz(S1, S1, OFF(rfi) + 4));
+    emit(op_mtspr(SPR_LR, S1));
+    emit(OP_BLR);
+}
+
+static void require_fp(uint32_t pc) {
+    if (B.fp_checked)
+        return;
+    B.fp_checked = true;
+    const uint32_t s = scratch();
+    emit(op_lwz(s, R_CTX, OFF(c.msr)));
+    emit(op_rlwinm(s, s, 0, 18, 18));
+    emit(op_cmpwi(s, 0));
+    emit(op_skip_if(CR_EQ, false, 1));
+    emit_cold(COLD_FP, pc);
+    B.pinned = 0;
+}
+
+typedef struct {
+    uint32_t op;       // D-form primary opcode
+    uint32_t x_op;     // X-form opcode with a zero base register
+    uint8_t  size;
+    bool     store, fp, update, indexed, quantized;
+} MemOp;
+
+static bool decode_mem(uint32_t w, MemOp *m) {
+    static const uint8_t kSize[24] = {4, 4, 1, 1, 4, 4, 1, 1, 2, 2, 2, 2, 2, 2, 0, 0, 4, 4, 8, 8, 4, 4, 8, 8};
+    const uint32_t op = w >> 26;
+    memset(m, 0, sizeof *m);
+    if (op >= 32 && op <= 55 && op != 46 && op != 47) {
+        m->op = op & ~1u;
+        m->update = op & 1u;
+        m->size = kSize[op - 32];
+        m->fp = op >= 48;
+        m->store = (op >= 36 && op <= 39) || op == 44 || op == 45 || op >= 52;
+        return true;
+    }
+    if (op == 56 || op == 57 || op == 60 || op == 61) {
+        *m = (MemOp){.op = op & ~1u, .size = 8, .fp = true, .quantized = true,
+                     .store = op >= 60, .update = op & 1u};
+        return true;
+    }
+    if (op == 4) {
+        const uint32_t xo = (w >> 1) & 63u;
+        if (xo != 6 && xo != 7 && xo != 38 && xo != 39)
+            return false;
+        *m = (MemOp){.op = (xo & 1u) ? 60 : 56, .size = 8, .fp = true, .quantized = true,
+                     .store = xo & 1u, .update = xo >= 32, .indexed = true};
+        return true;
+    }
+    if (op != 31)
+        return false;
+    const uint32_t xo = (w >> 1) & 0x3FFu;
+    m->indexed = true;
+    switch (xo) {
+    case 534: m->x_op = enc_x(31, 0, 0, 0, xo); m->size = 4; return true;
+    case 790: m->x_op = enc_x(31, 0, 0, 0, xo); m->size = 2; return true;
+    case 662: m->x_op = enc_x(31, 0, 0, 0, xo); m->size = 4; m->store = true; return true;
+    case 918: m->x_op = enc_x(31, 0, 0, 0, xo); m->size = 2; m->store = true; return true;
+    case 983: m->x_op = enc_x(31, 0, 0, 0, xo); m->size = 4; m->store = true; m->fp = true; return true;
+    default: break;
+    }
+    if ((xo & 31u) != 23u)
+        return false;
+    const uint32_t form = xo >> 5;
+    if (form > 23u || form == 14u || form == 15u)
+        return false;
+    m->op = 32u + (form & ~1u);
+    m->update = form & 1u;
+    m->size = kSize[form];
+    m->fp = form >= 16;
+    m->store = (form >= 4 && form <= 7) || form == 12 || form == 13 || form >= 20;
+    return true;
+}
+
+#define F_D(w) (((w) >> 21) & 31u)
+#define F_A(w) (((w) >> 16) & 31u)
+#define F_B(w) (((w) >> 11) & 31u)
+
+static uint32_t enc_mem(uint32_t w, const MemOp *m, uint32_t data, uint32_t base, int32_t disp) {
+    if (m->x_op)
+        return m->x_op | (data << 21) | (base << 11);
+    uint32_t low = (uint32_t)disp & 0xFFFFu;
+    if (m->quantized) {
+        const uint32_t wi = m->indexed ? (((w >> 10) & 1u) << 15) | (((w >> 7) & 7u) << 12)
+                                       : w & 0xF000u;
+        low = wi | ((uint32_t)disp & 0xFFFu);
+    }
+    return (m->op << 26) | (data << 21) | (base << 16) | low;
+}
+
+static int32_t mem_disp(uint32_t w, const MemOp *m) {
+    if (m->indexed)
+        return 0;
+    return m->quantized ? ((int32_t)(w << 20)) >> 20 : (int32_t)(int16_t)w;
+}
+
+static bool predict_ea(uint32_t w, const MemOp *m, bool constants_only, uint32_t *ea) {
+    const uint32_t a = F_A(w), b = F_B(w);
+    uint32_t sum = m->indexed ? 0 : (uint32_t)mem_disp(w, m);
+    for (uint32_t i = 0; i < (m->indexed ? 2u : 1u); ++i) {
+        const uint32_t r = i ? b : a;
+        if (i == 0 && a == 0 && !m->update)
+            continue;
+        if (B.known & (1u << r))
+            sum += B.value[r];
+        else if (!constants_only && !(B.written & (1u << r)))
+            sum += s_jit.c.gpr[r];
+        else
+            return false;
+    }
+    *ea = sum;
+    return true;
+}
+
+static void emit_update(uint32_t w, const MemOp *m) {
+    const uint32_t a = F_A(w);
+    const uint32_t src = read_gpr(a), dst = write_target(a);
+    if (m->indexed) {
+        const uint32_t rb = read_gpr(F_B(w));
+        emit(op_add(dst, src, rb));
+        write_gpr(a, dst);
+        return;
+    }
+    const int32_t disp = mem_disp(w, m);
+    emit(op_addi(dst, src, disp));
+    int32_t keep = -1;
+    for (uint32_t i = 0; i < SCRATCHES; ++i)
+        if (B.base_of[i] == (int8_t)a)
+            keep = (int32_t)i;
+    write_gpr(a, dst);
+    if (keep >= 0) {
+        emit(op_addi(SCRATCH0 + (uint32_t)keep, SCRATCH0 + (uint32_t)keep, disp));
+        B.base_of[keep] = (int8_t)a;
+    }
+}
+
+static void emit_wgp_append(uint32_t w, const MemOp *m, uint32_t data) {
+    const uint32_t p = scratch();
+    emit(op_lwz(p, R_CTX, OFF(wgp_ptr)));
+    uint32_t size = m->size;
+    if (m->quantized && (m->indexed ? (w >> 10) & 1u : (w >> 15) & 1u))
+        size = 4;   // W set: a single lane
+    if (m->fp) {
+        const uint32_t t = scratch();
+        emit(op_addi(t, R_CTX, OFF(wgp_slot)));
+        emit(enc_mem(w, m, data, t, 0));
+        for (uint32_t i = 0; i < size; i += 4u) {
+            emit(op_lwz(t, R_CTX, OFF(wgp_slot) + (int32_t)i));
+            emit(op_stw(t, p, (int32_t)i));
+        }
+    } else {
+        emit(enc_mem(w, m, data, p, 0));
+    }
+    emit(op_addi(p, p, (int32_t)size));
+    emit(op_stw(p, R_CTX, OFF(wgp_ptr)));
+}
+
+static void emit_hardware_mem(uint32_t pc, uint32_t w, const MemOp *m) {
+    const uint32_t gqr = m->indexed ? (w >> 7) & 7u : (w >> 12) & 7u;
+    if (!m->store || (m->quantized && gqr != 0)) {
+        emit_interp(pc);
+        return;
+    }
+    uint32_t ea;
+    const bool constant = predict_ea(w, m, true, &ea);
+    if (constant && !wii_ea_is_wgp(ea)) {
+        emit_interp(pc);
+        return;
+    }
+    if (constant) {
+        emit_wgp_append(w, m, m->fp ? F_D(w) : read_gpr(F_D(w)));
+        if (m->update) {
+            B.pinned = 0;
+            emit_update(w, m);
+        }
+        return;
+    }
+
+    forget_bases();
+    const uint32_t t = scratch();
+    if (m->indexed) {
+        const uint32_t rb = read_gpr(F_B(w));
+        if (F_A(w) == 0 && !m->update)
+            emit(op_mr(t, rb));
+        else
+            emit(op_add(t, read_gpr(F_A(w)), rb));
+    } else {
+        emit(op_addi(t, read_gpr(F_A(w)), mem_disp(w, m)));
+    }
+    emit(enc_d(27, t, t, WII_MMIO_WGP_EA >> 16));                              // xoris
+    emit(enc_d(10, CR_HOST << 2, t, (int32_t)(WII_MMIO_WGP_EA & 0xFFFFu)));    // cmplwi
+    const uint32_t to_slow = s_len;
+    emit(0);
+    B.pinned = 0;
+    emit_wgp_append(w, m, m->fp ? F_D(w) : read_gpr(F_D(w)));
+    if (m->update) {
+        B.pinned = 0;
+        forget_bases();
+        emit_update(w, m);
+    }
+    const uint32_t to_done = s_len;
+    emit(0);
+    s_code[to_slow] = op_skip_if(CR_EQ, false, s_len - to_slow - 1u);
+    const uint32_t known = B.known;
+    emit_interp(pc);
+    B.known = known;
+    s_code[to_done] = op_b((int32_t)(s_len - to_done) * 4);
+}
+
+static void emit_mem(uint32_t pc, uint32_t w, const MemOp *m) {
+    if (m->fp)
+        require_fp(pc);
+
+    uint32_t ea;
+    const bool predicted = predict_ea(w, m, false, &ea);
+    if (hardware_site(pc) || (predicted && wii_ea_is_mmio(ea | WII_MEM1_EA_UNCACHED))) {
+        emit_hardware_mem(pc, w, m);
+        return;
+    }
+    if (predicted && ea >> 29 != 4u && wii_mem_range(ea, 1))
+        mark_site(s_wide_sites, pc);
+    const bool wide = wide_site(pc);
+
+    int32_t disp = mem_disp(w, m);
+    uint32_t base;
+    if (m->indexed) {
+        const uint32_t rb = read_gpr(F_B(w));
+        base = scratch();
+        uint32_t from = rb;
+        if (F_A(w) != 0 || m->update) {
+            emit(op_add(base, read_gpr(F_A(w)), rb));
+            from = base;
+        }
+        if (wide)
+            emit_wide_address(base, from);
+        else
+            emit_host_address(base, from);
+    } else if (F_A(w) == 0) {
+        const uint32_t host = wii_host_address((uint32_t)disp);
+        base = scratch();
+        disp = (int32_t)(int16_t)host;
+        emit(op_lis(base, (host - (uint32_t)disp) >> 16));
+        if (m->quantized) {
+            emit(op_addi(base, base, disp));
+            disp = 0;
+        }
+    } else if (wide && F_A(w) != R_CYCLES && F_A(w) != R_CTX) {
+        const uint32_t ra = read_gpr(F_A(w));
+        base = scratch();
+        emit_wide_address(base, ra);
+    } else {
+        base = base_gpr(F_A(w));
+    }
+
+    if (m->fp) {
+        emit(enc_mem(w, m, F_D(w), base, disp));
+    } else if (m->store) {
+        emit(enc_mem(w, m, read_gpr(F_D(w)), base, disp));
+    } else {
+        const uint32_t rd = F_D(w);
+        if (m->update && m->indexed && rd == F_B(w)) {
+            const uint32_t loaded = scratch();
+            emit(enc_mem(w, m, loaded, base, disp));
+            B.pinned = 1u << (loaded - SCRATCH0);
+            emit_update(w, m);
+            if (lives_in_host(rd))
+                emit(op_mr(rd, loaded));
+            write_gpr(rd, loaded);
+            return;
+        }
+        const uint32_t dst = lives_in_host(rd) ? rd : scratch();
+        emit(enc_mem(w, m, dst, base, disp));
+        write_gpr(rd, dst);
+    }
+    if (m->update) {
+        B.pinned = 0;
+        emit_update(w, m);
+    }
+}
+
+// lmw / stmw as individual accesses.
+static void emit_multiple(uint32_t pc, uint32_t w) {
+    const bool store = (w >> 26) == 47;
+    const uint32_t a = F_A(w);
+    uint32_t base;
+    if (a == 0) {
+        base = scratch();
+        emit(op_lis(base, WII_HOST_XOR >> 16));
+    } else if (wide_site(pc) && lives_in_host(a)) {
+        base = scratch();
+        emit_wide_address(base, a);
+    } else {
+        base = base_gpr(a);
+    }
+    const uint32_t keep = B.pinned;
+    for (uint32_t r = F_D(w); r < 32; ++r) {
+        const int32_t disp = (int32_t)(int16_t)w + (int32_t)(r - F_D(w)) * 4;
+        B.pinned = keep;
+        if (store) {
+            emit(op_stw(read_gpr(r), base, disp));
+        } else {
+            const uint32_t dst = write_target(r);
+            emit(op_lwz(dst, base, disp));
+            write_gpr(r, dst);
+        }
+    }
+}
+
+// dcbst, dcbf, and dcbi do nothing to coherent memory.
+static void emit_flush(uint32_t w) {
+    const uint32_t rb = read_gpr(F_B(w));
+    const uint32_t page = lives_in_host(F_B(w)) ? scratch() : rb;
+    if (F_A(w) != 0)
+        emit(op_add(page, read_gpr(F_A(w)), rb));
+    emit(op_rlwinm(page, F_A(w) != 0 ? page : rb, 32u - WII_DIRTY_PAGE_SHIFT + 2u,
+                   WII_DIRTY_PAGE_SHIFT + 1u, 29));
+    const uint32_t map = scratch(), now = scratch();
+    emit(op_lwz(map, R_CTX, OFF(dirty_page)));
+    emit(op_lwz(now, map, (int32_t)offsetof(WiiDirtyMap, clock) - (int32_t)offsetof(WiiDirtyMap, page)));
+    emit(enc_x(31, now, map, page, 151));   // stwx
+}
+
+static void emit_dcbz(uint32_t pc, uint32_t w) {
+    const uint32_t rb = read_gpr(F_B(w));
+    const uint32_t s = scratch();
+    uint32_t from = rb;
+    if (F_A(w) != 0) {
+        emit(op_add(s, read_gpr(F_A(w)), rb));
+        from = s;
+    }
+    if (wide_site(pc) || w >> 26 == 4u)   // dcbz_l is only ever aimed at the locked cache
+        emit_wide_address(s, from);
+    else
+        emit_host_address(s, from);
+
+    const uint32_t t = scratch();
+    emit(op_rlwinm(t, s, 0, 0, 16));
+    emit(enc_d(27, t, t, WII_HOST_XOR >> 16));
+    emit(op_cmpwi(t, 0));
+    emit(op_skip_if(CR_EQ, true, 1));
+    emit(enc_x(31, 0, 0, s, 1014));
+}
+
+// Integer instruction whose register fields may need substituting.
+typedef enum { ALU_NONE, ALU_D_A, ALU_D_AB, ALU_A_S, ALU_A_SB, ALU_A_SA, ALU_CMP_A, ALU_CMP_AB } AluForm;
+
+static AluForm alu_form(uint32_t w) {
+    const uint32_t op = w >> 26;
+    switch (op) {
+    case 7: case 8: case 12: case 13: case 14: case 15: return ALU_D_A;
+    case 10: case 11: return ALU_CMP_A;
+    case 20: return ALU_A_SA;
+    case 21: case 24: case 25: case 26: case 27: case 28: case 29: return ALU_A_S;
+    case 23: return ALU_A_SB;
+    case 31: break;
+    default: return ALU_NONE;
+    }
+    switch ((w >> 1) & 0x3FFu) {
+    case 0: case 32: return ALU_CMP_AB;
+    case 28: case 60: case 124: case 284: case 316: case 412: case 444: case 476:
+    case 24: case 536: case 792: return ALU_A_SB;
+    case 824: case 26: case 922: case 954: return ALU_A_S;
+    default: break;
+    }
+    switch ((w >> 1) & 0x1FFu) {   // arithmetic forms carry OE in the bit above
+    case 266: case 40: case 8: case 10: case 136: case 138: case 235: case 75: case 11:
+    case 491: case 459: return ALU_D_AB;
+    case 104: case 200: case 202: case 232: case 234: return ALU_D_A;
+    default: return ALU_NONE;
+    }
+}
+
+static void emit_alu(uint32_t w, AluForm form) {
+    const uint32_t op = w >> 26, d = F_D(w), a = F_A(w), b = F_B(w);
+    uint32_t nd = d, na = a, nb = b, dest = 32;
+    const bool literal_zero = (op == 14 || op == 15) && a == 0;
+    switch (form) {
+    case ALU_D_AB: nb = read_gpr(b);  // fallthrough
+    case ALU_D_A:
+        if (!literal_zero) na = b == a && form == ALU_D_AB ? nb : read_gpr(a);
+        dest = d; nd = lives_in_host(d) ? d : scratch();
+        break;
+    case ALU_A_SB: nb = read_gpr(b);  // fallthrough
+    case ALU_A_S:
+        nd = form == ALU_A_SB && d == b ? nb : read_gpr(d);
+        dest = a; na = lives_in_host(a) ? a : scratch();
+        break;
+    case ALU_A_SA: nd = read_gpr(d); na = read_gpr(a); dest = a; break;
+    case ALU_CMP_AB: nb = read_gpr(b);  // fallthrough
+    case ALU_CMP_A: na = read_gpr(a); break;
+    default: break;
+    }
+    w &= ~(0x1Fu << 21 | 0x1Fu << 16);
+    w |= nd << 21 | na << 16;
+    if (form == ALU_D_AB || form == ALU_A_SB || form == ALU_CMP_AB)
+        w = (w & ~(0x1Fu << 11)) | nb << 11;
+    emit(w);
+    if (dest == 32)
+        return;
+
+    bool known = false;
+    uint32_t value = 0;
+    if ((op == 14 || op == 15) && (literal_zero || (B.known & (1u << a)))) {
+        value = (literal_zero ? 0 : B.value[a]) +
+                (op == 14 ? (uint32_t)(int32_t)(int16_t)w : w << 16);
+        known = true;
+    } else if ((op == 24 || op == 25) && (B.known & (1u << d))) {
+        value = B.value[d] | (op == 24 ? w & 0xFFFFu : w << 16);
+        known = true;
+    }
+    write_gpr(dest, dest == d && form <= ALU_D_AB ? nd : na);
+    if (known) {
+        B.known |= 1u << dest;
+        B.value[dest] = value;
+    }
+}
+
+static int32_t spr_offset(uint32_t spr, bool write) {
+    switch (spr) {
+    case SPR_LR: return OFF(c.lr);
+    case 26: return OFF(c.srr0);
+    case 27: return OFF(c.srr1);
+    case 1008: return OFF(c.hid0);
+    case 920: return write ? -1 : OFF(c.hid2);
+    default: break;
+    }
+    if (spr >= 272 && spr < 276) return OFF(c.sprg) + (int32_t)(spr - 272u) * 4;
+    if (spr >= 912 && spr < 920) return OFF(c.gqr) + (int32_t)(spr - 912u) * 4;
+    return -1;
+}
+
+// Primary-31 system instructions.
+static bool emit_system31(uint32_t pc, uint32_t w) {
+    const uint32_t d = F_D(w), xo = (w >> 1) & 0x3FFu;
+    const uint32_t spr = F_A(w) | F_B(w) << 5;
+    switch (xo) {
+    case 54: case 86: case 470:
+        emit_flush(w);
+        return true;
+    case 246: case 278: case 758: case 598: case 854:
+        return true;   // cache hints and ordering. Completely moot for coherent guest memory.
+    case 1014:
+        emit_dcbz(pc, w);
+        return true;
+    case 19: {         // mfcr
+        const uint32_t dst = write_target(d), t = scratch();
+        emit(OP_MFCR(dst));
+        emit(op_lwz(t, R_CTX, OFF(cr_host)));
+        emit((20u << 26) | (t << 21) | (dst << 16) | (16u << 6) | (19u << 1));
+        write_gpr(d, dst);
+        return true;
+    }
+    case 144: {        // mtcrf
+        const uint32_t src = read_gpr(d);
+        if (w & (0x08u << 12))
+            emit(op_stw(src, R_CTX, OFF(cr_host)));
+        emit((w & ~((0x1Fu << 21) | (0x08u << 12))) | src << 21);
+        return true;
+    }
+    case 83: {         // mfmsr
+        const uint32_t dst = write_target(d);
+        emit(op_lwz(dst, R_CTX, OFF(c.msr)));
+        write_gpr(d, dst);
+        return true;
+    }
+    case 146: {        // mtmsr
+        const uint32_t src = read_gpr(d), s = scratch(), t = scratch();
+        emit(op_stw(src, R_CTX, OFF(c.msr)));
+        emit(op_mr(s, src));
+        emit_interrupt_check(s, t, pc + 4u);
+        B.fp_checked = false;
+        return true;
+    }
+    case 371: {        // mftb
+        const uint32_t dst = write_target(d);
+        if (spr == 269u) {
+            emit(op_lwz(dst, R_CTX, OFF(timebase_upper)));
+        } else if (spr == 268u) {
+            const uint32_t t = scratch(), end = scratch();
+            emit_imm32(t, 0x15555556u);              // 2^32 / GUEST_CLOCK_TB_DIVISOR
+            emit(enc_x(31, t, t, R_CYCLES, 75));     // mulhw
+            emit(op_lwz(end, R_CTX, OFF(timebase_end)));
+            emit(enc_x(31, dst, t, end, 40));        // subf
+        } else {
+            return false;
+        }
+        write_gpr(d, dst);
+        return true;
+    }
+    case 339: {        // mfspr
+        const int32_t off = spr_offset(spr, false);
+        if (off < 0 && spr != SPR_XER && spr != SPR_CTR)
+            return false;
+        const uint32_t dst = write_target(d);
+        if (spr == SPR_CTR)
+            emit_read_ctr(dst, scratch());
+        else
+            emit(off >= 0 ? op_lwz(dst, R_CTX, off) : op_mfspr(dst, spr));
+        write_gpr(d, dst);
+        return true;
+    }
+    case 467: {        // mtspr
+        const int32_t off = spr_offset(spr, true);
+        if ((off < 0 && spr != SPR_XER && spr != SPR_CTR) || (spr == SPR_LR && hardware_site(pc)))
+            return false;
+        const uint32_t src = read_gpr(d);
+        emit(off >= 0 ? op_stw(src, R_CTX, off) : op_mtspr(spr, src));
+        if (spr >= 912 && spr < 920)
+            emit(op_mtspr(SPR_UGQR0 + (spr - 912u), src));
+        if (spr == SPR_CTR)
+            B.ctr_written = true;
+        if (spr == SPR_LR) {
+            const uint32_t t = scratch();
+            emit_jump_lookup(t, src);
+            emit(op_mtspr(SPR_LR, t));
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool touches_host_cr(uint32_t w) {
+    return F_D(w) >> 2 == CR_HOST || F_A(w) >> 2 == CR_HOST || F_B(w) >> 2 == CR_HOST;
+}
+
+// Only a compare aimed at CR needs help, others can just  run as is.
+static bool emit_fp(uint32_t pc, uint32_t w) {
+    const uint32_t op = w >> 26, xo = (w >> 1) & 0x3FFu;
+    const bool compare = (op == 63 && (xo == 0 || xo == 32 || xo == 64)) ||
+                         (op == 4 && (xo == 0 || xo == 32 || xo == 64 || xo == 96));
+    require_fp(pc);
+    if (compare && F_D(w) >> 2 == CR_HOST)
+        return false;
+    emit(w);
+    return true;
+}
+
+static bool idle_operands(uint32_t w, uint32_t *reads, uint32_t *writes) {
+    const uint32_t op = w >> 26, xo = (w >> 1) & 0x3FFu;
+    *reads = *writes = 0;
+    if (op == 32 || op == 34 || op == 40 || op == 42) {
+        *reads = F_A(w) ? 1u << F_A(w) : 0;
+        *writes = 1u << F_D(w);
+    } else if (op == 10 || op == 11) {
+        *reads = 1u << F_A(w);
+    } else if (op == 21 || op == 28) {
+        *reads = 1u << F_D(w);
+        *writes = 1u << F_A(w);
+    } else if (op == 31 && (xo == 0 || xo == 32)) {
+        *reads = 1u << F_A(w) | 1u << F_B(w);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool is_idle_loop(uint32_t pc) {
+    uint32_t reads[8], writes[8], written = 0, n = 0;
+    for (;; ++n) {
+        const uint32_t w = wii_read_u32(pc + n * 4u);
+        if (w == 0x48000000u && n == 0)
+            return true;                            // b .
+        if (w >> 26 == 16) {
+            if ((w & 3u) || !(F_D(w) & 4u) || (uint32_t)(int32_t)(int16_t)w != 0u - n * 4u || n == 0)
+                return false;
+            break;
+        }
+        if (n == 8 || !idle_operands(w, &reads[n], &writes[n]))
+            return false;
+        written |= writes[n];
+    }
+    uint32_t defined = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (reads[i] & written & ~defined)
+            return false;
+        defined |= writes[i];
+    }
+    return true;
+}
+
+static void add_side_exit(uint32_t w, uint32_t pc, uint32_t target, bool to_lr) {
+    B.side[B.sides].at = s_len;
+    B.side[B.sides].to_lr = to_lr;
+    B.side[B.sides].target = target;
+    B.side[B.sides].idle = !to_lr && target == B.start_pc && B.idle_loop;
+    B.side[B.sides].pc = pc;
+    B.side[B.sides].unspent = B.count - B.first;
+    ++B.sides;
+    emit((16u << 26) | (w & 0x03FF0000u));   // same BO/BI
+}
+
+typedef enum { FLOW_ON, FLOW_CALL, FLOW_END } Flow;
+
+static Flow emit_branch(uint32_t pc, uint32_t w, uint32_t *next) {
+    const uint32_t op = w >> 26, xo = (w >> 1) & 0x3FFu, bo = F_D(w), bi = F_A(w);
+    const bool link = w & 1u;
+    if (op == 18) {
+        const uint32_t disp = (uint32_t)((int32_t)(w << 6) >> 6) & ~3u;
+        const uint32_t target = (w & 2u) ? disp : pc + disp;
+        if (link) {
+            emit_call(pc, target);
+            return FLOW_CALL;
+        }
+        if (target > pc && target - pc < 0x1000u && target != s_stop_pc) {
+            *next = target;
+            return FLOW_ON;
+        }
+        emit_goto(pc, target, target == B.start_pc && B.idle_loop);
+        return FLOW_END;
+    }
+
+    const bool always = (bo & 0x14u) == 0x14u, to_lr = op == 19 && xo == 16;
+    if ((!(bo & 0x10u) && bi >> 2 == CR_HOST) || (op == 16 && link) || hardware_site(pc) ||
+        (!always && op == 19 && (link || !to_lr))) {
+        emit_interp(pc);
+        emit_cold(COLD_DISPATCH, pc + 4u);
+        return FLOW_END;
+    }
+    const uint32_t target = op == 16 ? ((w & 2u) ? 0u : pc) + (uint32_t)(int32_t)(int16_t)(w & 0xFFFCu) : 0;
+    if (always) {
+        if (op == 16)
+            emit_goto(pc, target, target == B.start_pc && B.idle_loop);
+        else if (to_lr && !link)
+            emit_return();
+        else
+            emit_indirect(pc, to_lr, link);
+        return link ? FLOW_CALL : FLOW_END;
+    }
+    add_side_exit(w, pc, target, to_lr);
+    *next = pc + 4u;
+    return FLOW_ON;
+}
+
+static void open_block(uint32_t pc) {
+    B.start_pc = pc;
+    B.entry = s_len;
+    B.first = B.count;
+    B.first_side = B.sides;
+    B.written = B.count ? 0xFFFFFFFFu : 0;
+    B.known = 0;
+    B.ctr_written = B.fp_checked = false;
+    B.idle_loop = is_idle_loop(pc);
+    B.handler_return = 0;
+    forget_bases();
+    uint32_t *slot = jump_slot(pc);
+    if (slot)
+        *slot = B.base + s_len * 4u;
+    emit(0);
+}
+
+static void close_block(void) {
+    const uint32_t count = B.count - B.first;
+    s_code[B.entry] = op_addi(R_CYCLES, R_CYCLES, -(int32_t)count);
+    for (uint32_t i = B.first_side; i < B.sides; ++i)
+        B.side[i].unspent = count - B.side[i].unspent;
+    s_blocks[s_block_count++] = (Block){
+        .pc = B.start_pc, .host = s_bump + B.entry * 4u, .host_end = s_bump + s_len * 4u,
+        .pad = B.first ? 0 : s_bump, .map = s_map_count + B.first, .count = count,
+    };
+}
+
+static void emit_side_exits(void) {
+    for (uint32_t i = 0; i < B.sides; ++i) {
+        s_code[B.side[i].at] |= ((s_len - B.side[i].at) * 4u) & 0xFFFCu;
+        if (B.side[i].unspent)
+            emit(op_addi(R_CYCLES, R_CYCLES, (int32_t)B.side[i].unspent));
+        if (B.side[i].to_lr)
+            emit_return();
+        else
+            emit_goto(B.side[i].pc, B.side[i].target, B.side[i].idle);
+    }
+}
+
+static void emit_cold_part(uint32_t hot, uint32_t first_block) {
+    const uint32_t hot_base = B.base;
+    B.base = area_addr(s_cold_bump) - hot * 4u;
+    for (uint32_t i = 0; i < B.colds; ++i) {
+        const uint32_t slot = hot_base + B.cold[i].at * 4u, target = B.cold[i].target;
+        s_code[B.cold[i].at] = op_b((int32_t)(B.base + s_len * 4u - slot));
+        switch (B.cold[i].kind) {
+        case COLD_DISPATCH: emit_exit(target, s_stub_dispatch, false); break;
+        case COLD_IDLE:     emit_exit(target, s_stub_idle, false); break;
+        case COLD_FP:       emit_exit(target, s_stub_fp, false); break;
+        case COLD_LINK:
+        case COLD_CALL:
+            emit_exit(target, s_stub_link, true);
+            emit(slot | (B.cold[i].kind == COLD_CALL ? 1u : 0u));
+            break;
+        }
+    }
+    for (uint32_t i = first_block + 1u; i < s_block_count; ++i) {
+        s_blocks[i].pad = s_cold_bump + (s_len - hot) * 4u;
+        emit_reload_lr();
+        emit_branch_to(B.base, area_addr(s_blocks[i].host), false);
+    }
+}
+
+static uint32_t translate(uint32_t start_pc) {
+    if (s_bump + CODE_MAX * 4u > s_cold_start || s_cold_bump + CODE_MAX * 4u > s_area_size ||
+        s_block_count + BLOCK_INSTS > BLOCK_CAP || s_map_count + BLOCK_INSTS > MAP_CAP)
+        ppc_xlate_invalidate_cache();
+
+    memset(&B, 0, sizeof B);
+    B.base = area_addr(s_bump);
+    s_len = 0;
+    emit_reload_lr();             // only C enters here
+    const uint32_t first_block = s_block_count;
+    open_block(start_pc);
+
+    MapEntry *map = &s_map[s_map_count];
+    uint32_t pc = start_pc;
+    Flow flow = FLOW_ON;
+    while (flow != FLOW_END) {
+        if (flow == FLOW_CALL) {
+            if (pc != s_stop_pc && B.count < BLOCK_INSTS && !find_host(pc)) {
+                close_block();
+                open_block(pc);
+            } else {
+                emit_goto(pc - 4u, pc, false);
+                break;
+            }
+            flow = FLOW_ON;
+        }
+        if (B.count == BLOCK_INSTS || B.sides == SIDE_EXITS || s_len > CODE_MAX / 2u ||
+            (pc == s_stop_pc && B.count)) {
+            emit_goto(pc - 4u, pc, false);
+            break;
+        }
+        const uint32_t w = wii_read_u32(pc), op = w >> 26;
+        const uint32_t xo = (w >> 1) & 0x3FFu;
+        map[B.count++] = (MapEntry){pc, s_len * 4u};
+        B.pinned = 0;
+        uint32_t next = pc + 4u;
+        MemOp mem;
+        AluForm alu;
+
+        // Only a handler that runs straight through and leaves its return state alone comes back
+        // to where the system call was.
+        const bool system_write = op == 31 && (xo == 146 || (xo == 467 && (F_A(w) == 26u || F_A(w) == 27u)));
+        if (op == 16 || op == 17 || op == 18 || system_write)
+            B.handler_return = 0;
+
+        if (op == 16 || op == 18 || (op == 19 && (xo == 16 || xo == 528))) {
+            flow = emit_branch(pc, w, &next);
+        } else if (op == 17) {
+            emit_syscall(pc);
+            B.fp_checked = false;
+            B.handler_return = next;
+            next = PPC_SYSCALL_VECTOR;
+        } else if (op == 19 && xo == 50 && B.handler_return) {
+            emit_inline_rfi(B.handler_return);
+            B.fp_checked = false;
+            next = B.handler_return;
+            B.handler_return = 0;
+        } else if (op == 19 && xo == 50) {
+            emit_rfi();
+            flow = FLOW_END;
+        } else if (decode_mem(w, &mem)) {
+            emit_mem(pc, w, &mem);
+            if (wide_site(pc))
+                map[B.count - 1u].pc |= MAP_WIDE;
+        } else if (op == 46 || op == 47) {
+            emit_multiple(pc, w);
+        } else if ((alu = alu_form(w)) != ALU_NONE &&
+                   !(alu >= ALU_CMP_A && F_D(w) >> 2 == CR_HOST)) {
+            emit_alu(w, alu);
+        } else if (op == 4 && xo == 1014) {
+            emit_dcbz(pc, w);
+        } else if (op == 59 || op == 63 || op == 4) {
+            if (!emit_fp(pc, w))
+                emit_interp(pc);
+        } else if (op == 19 && xo == 150) {
+            // isync
+        } else if (op == 19 && !touches_host_cr(w) &&
+                   (xo == 0 || xo == 33 || xo == 129 || xo == 193 || xo == 225 || xo == 257 ||
+                    xo == 289 || xo == 417 || xo == 449)) {
+            emit(w);
+        } else if (op != 31 || !emit_system31(pc, w)) {
+            emit_interp(pc);
+            PpcInst in;
+            if (!ppc_decode(w, &in)) {
+                emit_cold(COLD_DISPATCH, pc + 4u);
+                flow = FLOW_END;
+            }
+        }
+        pc = next;
+    }
+
+    close_block();
+    emit_side_exits();
+    const uint32_t hot = s_len;
+    s_blocks[s_block_count - 1u].host_end = s_bump + hot * 4u;
+    emit_cold_part(hot, first_block);
+    if (s_len > CODE_MAX || !commit_pair(s_bump, s_code, hot, s_cold_bump, s_code + hot, s_len - hot)) {
+        WHBLogPrintf("cpu_xlate: block 0x%08X failed (%u words)", start_pc, s_len);
+        s_status = PPC_XLATE_ERROR;
         return 0;
     }
 
-    void (*fn)(void) = (void (*)(void))(uintptr_t)s_area;
-
-    BOOL irq = OSDisableInterrupts();
-    fn();
-    OSRestoreInterrupts(irq);
-
-    s_run_status = PPC_XLATE_OK;
-    return 0;
-}
-
-static PpcXlateResult run_on_codegen_core(void) {
-    OSGetCodegenVirtAddrRange(&s_area, &s_area_size);
-    if (!s_area || s_area_size < s_len * 4)
-        return PPC_XLATE_UNAVAILABLE;
-
-    static OSThread thread;
-    const uint32_t stackSize = 64u * 1024u;
-    uint8_t *stack = memalign(16, stackSize);
-    if (!stack)
-        return PPC_XLATE_ERROR;
-
-    OSThreadAttributes affinity = (OSThreadAttributes)(1u << OSGetCodegenCore());
-    s_run_status = PPC_XLATE_ERROR;
-    if (!OSCreateThread(&thread, xlateThreadEntry, 0, NULL,
-                        stack + stackSize, stackSize, 16, affinity)) {
-        free(stack);
-        return PPC_XLATE_ERROR;
+    for (uint32_t i = 0; i < B.count; ++i) {
+        const uint32_t line = (map[i].pc & WII_FASTMEM_MASK) >> 5;
+        if (line < PHYS_LINES)
+            s_code_lines[line >> 3] |= (uint8_t)(1u << (line & 7u));
+        map[i].host += s_bump;
     }
-    OSResumeThread(&thread);
-    int ret = 0;
-    OSJoinThread(&thread, &ret);
-    free(stack);
-    return s_run_status;
+    s_map_count += B.count;
+    s_bump = (s_bump + hot * 4u + 31u) & ~31u;
+    s_cold_bump += (s_len - hot) * 4u;
+    return area_addr(s_blocks[first_block].host);
 }
 
-PpcXlateResult ppc_xlate_run_block(PpcContext *ctx, uint32_t guest_pc,
-                                   const uint32_t *guest, uint32_t count) {
-    (void)guest_pc;
-    if (!wii_mem_fastmem_window())
-        return PPC_XLATE_UNAVAILABLE;
+static uint32_t host_for(uint32_t pc) {
+    const uint32_t host = find_host(pc);
+    return host ? host : translate(pc);
+}
 
-    uint32_t ctx_addr = (uint32_t)(uintptr_t)ctx;
+// Last block starting at or before an offset in the hot part of the area.
+static Block *block_at(uint32_t offset) {
+    uint32_t lo = 0, hi = s_block_count;
+    while (lo + 1u < hi) {
+        const uint32_t mid = (lo + hi) / 2u;
+        if (s_blocks[mid].host <= offset) lo = mid; else hi = mid;
+    }
+    return s_block_count ? &s_blocks[lo] : NULL;
+}
+
+static uint32_t pad_for(uint32_t host) {
+    const uint32_t i = (host >> 2) % PAD_CAP;
+    if (s_pads[i].host != host) {
+        const Block *b = block_at(host - area_addr(0));
+        s_pads[i].host = host;
+        s_pads[i].pad = area_addr(b->pad);
+    }
+    return s_pads[i].pad;
+}
+
+static volatile uint32_t s_fault_host;
+
+static BOOL on_memory_fault(OSContext *context) {
+    if (context->srr0 - area_addr(0) >= s_area_size)
+        return FALSE;
+    s_fault_host = context->srr0;
+    context->srr0 = s_stub_fault;
+    return TRUE;
+}
+
+static bool accessed_ea(uint32_t w, uint32_t *ea) {
+    const PpcContext *c = &s_jit.c;
+    const uint32_t op = w >> 26, base = F_A(w) ? c->gpr[F_A(w)] : 0;
+    MemOp m;
+    if (decode_mem(w, &m))
+        *ea = base + (m.indexed ? c->gpr[F_B(w)] : (uint32_t)mem_disp(w, &m));
+    else if (op == 46 || op == 47)
+        *ea = base + (uint32_t)(int32_t)(int16_t)w;
+    else if ((op == 31 || op == 4) && ((w >> 1) & 0x3FFu) == 1014u)
+        *ea = base + c->gpr[F_B(w)];
+    else
+        return false;
+    return true;
+}
+
+static bool resolve_fault(uint32_t *pc) {
+    const uint32_t fault = s_fault_host - area_addr(0);
+    Block *b = block_at(fault);
+    if (!b || fault >= b->host_end)
+        return false;
+    uint32_t i = b->count - 1u, ea;
+    while (i && s_map[b->map + i].host > fault)
+        --i;
+    *pc = s_map[b->map + i].pc & ~MAP_WIDE;
+    const bool was_wide = s_map[b->map + i].pc & MAP_WIDE;
+    const bool memory = accessed_ea(wii_read_u32(*pc), &ea) && !wii_ea_is_mmio(ea | WII_MEM1_EA_UNCACHED) &&
+                        wii_mem_range(ea, 1);
+    mark_site(memory && !was_wide ? s_wide_sites : s_hardware_sites, *pc);
+    ++s_session.memory_faults;
+
+    const uint32_t retired = b->pc & ~1u;
+    uint32_t *slot = jump_slot(retired);
+    if (slot && *slot == area_addr(b->host))
+        *slot = s_stub_dispatch;
+    b->pc = retired | 1u;   // never matches a lookup again
+    B.base = area_addr(b->host);
     s_len = 0;
-    if (!emit_prologue(ctx_addr))
-        return PPC_XLATE_ERROR;
-
-    PpcXlateResult er = emit_block(guest, count);
-    if (er != PPC_XLATE_OK)
-        return er;
-
-    if (!emit_epilogue(ctx_addr))
-        return PPC_XLATE_ERROR;
-
-    return run_on_codegen_core();
-}
-
-// Block cache + dispatcher
-#define MAX_BLOCK_INSTS 256u
-#define XCACHE_SNAPSHOT_WORDS 32u
-
-typedef enum {
-    TERM_INTERP,       // branch / system / an op the emitter can't handle
-    TERM_MMIO,         // a memory op whose static EA lands in hardware registers
-    TERM_FALLTHROUGH,  // ran to the block length cap with no terminator
-} TermKind;
-
-typedef struct {
-    bool     used;
-    uint32_t start_pc;
-    uint32_t code_off;      // byte offset of the body in the codegen area
-    uint32_t guest_count;   // guest instructions emitted in the body
-    uint32_t term_pc;       // guest PC of the terminator
-    TermKind term_kind;
-    PpcInst  term;          // decoded terminator
-    uint32_t exec_count;    // executions this slice
-    uint8_t  source_count;
-    uint32_t source[XCACHE_SNAPSHOT_WORDS];
-} XBlock;
-
-#define XCACHE_CAP 4096u
-static XBlock   s_cache[XCACHE_CAP];
-static uint32_t s_codegen_bump;
-static PpcContext *s_cache_ctx;
-static uint32_t s_code_mutation_logs;
-
-void ppc_xlate_invalidate_cache(void) {
-    memset(s_cache, 0, sizeof s_cache);
-    s_codegen_bump = 0;
-    s_code_mutation_logs = 0;
-}
-
-// Session parameters and results
-static PpcContext   *s_ctx;
-static uint32_t      s_entry, s_stop, s_max_blocks;
-static bool          s_run_to_gx;
-static bool          s_large_count_logged;
-static PpcXlateSession s_session;
-static PpcXlateResult  s_session_status;
-static uint32_t s_external_irq_logs;
-
-static void log_guest_words(const char *label, uint32_t ea, uint32_t count) {
-    for (uint32_t i = 0; i < count; i += 4u) {
-        WHBLogPrintf("guest: %s @0x%08X %08X %08X %08X %08X", label, ea + i * 4u,
-                     wii_read_u32(ea + i * 4u), wii_read_u32(ea + (i + 1u) * 4u),
-                     wii_read_u32(ea + (i + 2u) * 4u), wii_read_u32(ea + (i + 3u) * 4u));
-    }
-}
-
-static void log_large_counted_loop(const XBlock *b, const PpcContext *c) {
-    WHBLogPrintf("guest: oversized counted loop pc=%08X term=%08X word=%08X ctr=%08X lr=%08X sp=%08X cr=%08X xer=%08X",
-                 b->start_pc, b->term_pc, b->term.raw, c->ctr, c->lr, c->gpr[1], c->cr, c->xer);
-    for (uint32_t r = 0; r < 32u; r += 4u) {
-        WHBLogPrintf("guest: loop gpr%u-%u %08X %08X %08X %08X", r, r + 3u,
-                     c->gpr[r], c->gpr[r + 1u], c->gpr[r + 2u], c->gpr[r + 3u]);
-    }
-    log_guest_words("loop setup", b->start_pc - 0x80u, 32u);
-
-    uint32_t sp = c->gpr[1];
-    for (uint32_t frame = 0; frame < 8u; ++frame) {
-        if (!wii_mem_range(sp, 8u))
-            break;
-        uint32_t previous = wii_read_u32(sp);
-        uint32_t saved_lr = wii_mem_range(previous, 8u) ? wii_read_u32(previous + 4u) : 0;
-        WHBLogPrintf("guest: loop frame[%u] sp=%08X previous=%08X saved-lr=%08X",
-                     frame, sp, previous, saved_lr);
-        if (previous <= sp || previous - sp > 0x100000u)
-            break;
-        sp = previous;
-    }
-}
-
-static bool take_external_interrupt(PpcContext *c, uint32_t *pc) {
-    if (!(c->msr & PPC_MSR_EE) || !wii_mmio_irq_pending())
-        return false;
-
-    if (wii_read_u32(PPC_EXTERNAL_VECTOR) == 0)
-        return false;
-
-    if (s_external_irq_logs < 8u) {
-        WHBLogPrintf("guest: external irq pc=0x%08X cause=0x%08X mask=0x%08X",
-                     *pc, wii_mmio_irq_cause(), wii_mmio_read(WII_MMIO_PI_INTMR, 4));
-        ++s_external_irq_logs;
-    }
-    c->srr0 = *pc;
-    c->srr1 = c->msr;
-    c->msr &= ~PPC_MSR_EE;
-    c->pc = PPC_EXTERNAL_VECTOR;
-    *pc = PPC_EXTERNAL_VECTOR;
-    return true;
-}
-
-static bool take_decrementer_interrupt(PpcContext *c, uint32_t *pc) {
-    if (!(c->msr & PPC_MSR_EE) || !ppc_decrementer_pending(c))
-        return false;
-    if (wii_read_u32(PPC_DECREMENTER_VECTOR) == 0)
-        return false;
-
-    ppc_decrementer_acknowledge_exception(c);
-    c->srr0 = *pc;
-    c->srr1 = c->msr;
-    c->msr &= ~PPC_MSR_EE;
-    c->pc = PPC_DECREMENTER_VECTOR;
-    *pc = PPC_DECREMENTER_VECTOR;
-    return true;
-}
-
-static bool take_program_exception(PpcContext *c, uint32_t fault_pc, uint32_t *pc) {
-    if (wii_read_u32(PPC_PROGRAM_VECTOR) == 0)
-        return false;
-
-    c->srr0 = fault_pc;
-    c->srr1 = c->msr;
-    c->msr &= ~(PPC_MSR_EE | PPC_MSR_PR);
-    c->pc = PPC_PROGRAM_VECTOR;
-    *pc = PPC_PROGRAM_VECTOR;
-    WHBLogPrintf("guest: program exception pc=0x%08X word=0x%08X vector=0x%08X",
-                 fault_pc, wii_read_u32(fault_pc), PPC_PROGRAM_VECTOR);
-    return true;
-}
-
-static XBlock *cache_find(uint32_t pc) {
-    uint32_t i = (pc >> 2) % XCACHE_CAP;
-    for (uint32_t n = 0; n < XCACHE_CAP; ++n) {
-        XBlock *b = &s_cache[i];
-        if (!b->used) return NULL;
-        if (b->start_pc == pc) {
-            uint32_t changed = XCACHE_SNAPSHOT_WORDS;
-            for (uint32_t w = 0; w < b->source_count; ++w) {
-                if (wii_read_u32(pc + w * 4u) != b->source[w]) {
-                    changed = w;
-                    break;
-                }
-            }
-            if (changed != XCACHE_SNAPSHOT_WORDS && s_code_mutation_logs < 2u) {
-                WHBLogPrintf("guest: cached code modified @0x%08X +%u r3=%08X r4=%08X ctr=%08X",
-                             pc, changed * 4u, s_ctx->gpr[3], s_ctx->gpr[4], s_ctx->ctr);
-                for (uint32_t w = 0; w < b->source_count; w += 4u) {
-                    WHBLogPrintf("guest: cached old @0x%08X %08X %08X %08X %08X new %08X %08X %08X %08X",
-                                 pc + w * 4u, b->source[w], b->source[w + 1u],
-                                 b->source[w + 2u], b->source[w + 3u],
-                                 wii_read_u32(pc + w * 4u), wii_read_u32(pc + (w + 1u) * 4u),
-                                 wii_read_u32(pc + (w + 2u) * 4u), wii_read_u32(pc + (w + 3u) * 4u));
-                }
-                ++s_code_mutation_logs;
-            }
-            return b;
-        }
-        i = (i + 1) % XCACHE_CAP;
-    }
-    return NULL;
-}
-
-static XBlock *cache_alloc(uint32_t pc) {
-    uint32_t i = (pc >> 2) % XCACHE_CAP;
-    for (uint32_t n = 0; n < XCACHE_CAP; ++n) {
-        XBlock *b = &s_cache[i];
-        if (!b->used) {
-            b->used = true;
-            b->start_pc = pc;
-            b->exec_count = 0;
-            return b;
-        }
-        i = (i + 1) % XCACHE_CAP;
-    }
-    return NULL;   // cache full
-}
-
-// Enough to recognise a memory op whose base register was just loaded with an immediate (lis/li/addi/ori).
-// A separate conservative bit catches common runtime indexed hardware register bases.
-static void track_alu(uint32_t *cval, bool *known, bool *maybe_mmio, const PpcInst *in) {
-    switch (in->primary) {
-    case 14:  // addi / li
-        if (in->ra == 0)            { cval[in->rd] = (uint32_t)in->imm; known[in->rd] = true; maybe_mmio[in->rd] = false; }
-        else if (known[in->ra])     { cval[in->rd] = cval[in->ra] + (uint32_t)in->imm; known[in->rd] = true; maybe_mmio[in->rd] = false; }
-        else                        { known[in->rd] = false; maybe_mmio[in->rd] = maybe_mmio[in->ra]; }
-        return;
-    case 15:  // addis / lis
-        if (in->ra == 0)            { cval[in->rd] = (uint32_t)in->imm << 16; known[in->rd] = true; maybe_mmio[in->rd] = false; }
-        else if (known[in->ra])     { cval[in->rd] = cval[in->ra] + ((uint32_t)in->imm << 16); known[in->rd] = true; maybe_mmio[in->rd] = false; }
-        else                        { known[in->rd] = false; maybe_mmio[in->rd] = maybe_mmio[in->ra]; }
-        if ((uint16_t)in->imm == 0xCC00u || (uint16_t)in->imm == 0xCD00u)
-            maybe_mmio[in->rd] = true;
-        return;
-    case 24:  // ori
-        if (known[in->rd])          { cval[in->ra] = cval[in->rd] | (uint16_t)in->raw; known[in->ra] = true; maybe_mmio[in->ra] = maybe_mmio[in->rd]; }
-        else                        { known[in->ra] = false; maybe_mmio[in->ra] = maybe_mmio[in->rd]; }
-        return;
-    case 25:  // oris
-        if (known[in->rd])          { cval[in->ra] = cval[in->rd] | ((uint32_t)(uint16_t)in->raw << 16); known[in->ra] = true; maybe_mmio[in->ra] = maybe_mmio[in->rd]; }
-        else                        { known[in->ra] = false; maybe_mmio[in->ra] = maybe_mmio[in->rd]; }
-        return;
-    default:
-        {
-        bool any_mmio = false;
-        for (uint32_t r = 0; r < 32; ++r)
-            any_mmio |= maybe_mmio[r];
-        known[in->rd] = false;
-        known[in->ra] = false;
-        maybe_mmio[in->rd] |= any_mmio;
-        maybe_mmio[in->ra] |= any_mmio;
-        return;
-        }
-    }
-}
-
-// Emit the straight-line body starting at `start_pc` into s_code.
-static bool emit_body(uint32_t start_pc, uint32_t *guest_count,
-                      TermKind *tk, uint32_t *term_pc, PpcInst *term) {
-    uint32_t cval[32];
-    bool     known[32];
-    bool     maybe_mmio[32];
-    memset(known, 0, sizeof known);
-    for (uint32_t r = 0; r < 32; ++r)
-        maybe_mmio[r] = wii_ea_is_mmio(s_ctx->gpr[r]);
-
-    for (uint32_t i = 0;; ++i) {
-        if (i >= MAX_BLOCK_INSTS) {
-            *tk = TERM_FALLTHROUGH;
-            *term_pc = start_pc + i * 4;
-            *guest_count = i;
-            return true;
-        }
-        uint32_t pc = start_pc + i * 4;
-        uint32_t word = wii_read_u32(pc);
-        PpcInst in;
-        if (!ppc_decode(word, &in)) {
-            *tk = TERM_INTERP; *term_pc = pc; *term = in; *guest_count = i; return true;
-        }
-
-        switch (in.class) {
-        case PPC_CLASS_ALU:
-            if (alu_uses_reserved_gpr(&in)) {
-                *tk = TERM_INTERP; *term_pc = pc; *term = in; *guest_count = i; return true;
-            }
-            if (!emit(word)) return false;
-            track_alu(cval, known, maybe_mmio, &in);
-            break;
-        case PPC_CLASS_FP:
-            if (!emit(word)) return false;
-            break;
-        case PPC_CLASS_LOAD:
-        case PPC_CLASS_STORE: {
-            if (in.mem_size == 0) {
-                *tk = TERM_INTERP; *term_pc = pc; *term = in; *guest_count = i; return true;
-            }
-            bool ea_known = false;
-            uint32_t ea = 0;
-            if (!in.mem_indexed) {
-                if (in.ra == 0)          { ea_known = true; ea = (uint32_t)in.imm; }
-                else if (known[in.ra])   { ea_known = true; ea = cval[in.ra] + (uint32_t)in.imm; }
-            }
-            if ((ea_known && wii_ea_is_mmio(ea)) || maybe_mmio[in.ra]) {
-                *tk = TERM_MMIO; *term_pc = pc; *term = in; *guest_count = i; return true;
-            }
-            if (!emit_mem(&in)) {   // indexed or reserved register
-                *tk = TERM_INTERP; *term_pc = pc; *term = in; *guest_count = i; return true;
-            }
-            if (in.class == PPC_CLASS_LOAD && !in.is_fp_mem) {
-                known[in.rd] = false;
-                maybe_mmio[in.rd] = in.mem_size == 4;
-            }
-            if (in.mem_update) { known[in.ra] = false; maybe_mmio[in.ra] = false; }
-            break;
-        }
-        case PPC_CLASS_SYSTEM:
-            if (!cache_noop(&in)) {
-                *tk = TERM_INTERP; *term_pc = pc; *term = in; *guest_count = i; return true;
-            }
-            break;
-        default:   // BRANCH / SYSTEM / PS
-            *tk = TERM_INTERP; *term_pc = pc; *term = in; *guest_count = i; return true;
-        }
-    }
-}
-
-// Effective address of a memory op from the live context.
-static uint32_t mem_ea(const PpcContext *c, const PpcInst *in) {
-    uint32_t base = (in->ra == 0 && !in->mem_update) ? 0 : c->gpr[in->ra];
-    return in->mem_indexed ? base + c->gpr[in->rb] : base + (uint32_t)in->imm;
-}
-
-// Service one hardware register access by routing WGP writes to the GX FIFO capture
-// and IPC control writes to the IOS dispatcher.
-static void service_mmio(PpcContext *c, const PpcInst *in) {
-    uint32_t ea = mem_ea(c, in);
-    uint32_t size = in->mem_size;
-
-    if (in->class == PPC_CLASS_STORE) {
-        uint64_t val;
-        if (in->is_fp_mem) {
-            if (size == 8) {
-                val = c->fpr[in->rd].u;
-            } else {
-                float f = (float)c->fpr[in->rd].d;
-                uint32_t bits; memcpy(&bits, &f, 4); val = bits;
-            }
-        } else if (in->mem_byterev) {
-            val = size == 2 ? __builtin_bswap16((uint16_t)c->gpr[in->rd])
-                            : __builtin_bswap32(c->gpr[in->rd]);
-        } else {
-            val = c->gpr[in->rd];
-        }
-        wii_mmio_write(ea, val, size);
-        if (wii_ea_is_wgp(ea) && s_session.first_gx_write_ea == 0)
-            s_session.first_gx_write_ea = ea;
+    if (b->host_end - b->host >= 4u * 4u) {
+        emit_exit(retired, s_stub_link, true);
+        emit(B.base);
     } else {
-        uint32_t v = wii_mmio_read(ea, size);
-        if (in->is_fp_mem) {
-            if (size == 8) c->fpr[in->rd].u = (uint64_t)v << 32;
-            else { float f; uint32_t bits = v; memcpy(&f, &bits, 4); c->fpr[in->rd].d = (double)f; }
-        } else if (in->mem_byterev) {
-            c->gpr[in->rd] = size == 2 ? __builtin_bswap16((uint16_t)v)
-                                       : __builtin_bswap32(v);
-        } else {
-            if (size == 1) {
-                v &= 0xFF;
-            } else if (size == 2) {
-                bool sign = in->primary == 42 || in->primary == 43 ||
-                            in->xo == 343 || in->xo == 375;
-                v = sign ? (uint32_t)(int32_t)(int16_t)v : v & 0xFFFFu;
-            }
-            c->gpr[in->rd] = v;
-        }
+        emit_exit(retired, s_stub_dispatch, false);
     }
-    if (in->mem_update)
-        c->gpr[in->ra] = ea;
+    return commit(b->host, s_code, s_len);
 }
 
-// From an MMIO terminator service that access and every immediately following
-// memory op whose live EA is also MMIO.
-static bool service_mmio_run(PpcContext *c) {
-    for (;;) {
-        PpcInst in;
-        if (!ppc_decode(wii_read_u32(c->pc), &in))
-            return false;
-        if (in.class != PPC_CLASS_LOAD && in.class != PPC_CLASS_STORE)
-            return false;
-        if (!wii_ea_is_mmio(mem_ea(c, &in)))
-            return false;
-        service_mmio(c, &in);
-        wii_audio_advance_guest_cycles(1);
-        c->pc += 4;
-        if (s_run_to_gx && s_session.first_gx_write_ea != 0)
+static void enter_exception(PpcContext *c, uint32_t vector, uint32_t resume_pc) {
+    c->srr0 = resume_pc;
+    c->srr1 = c->msr;
+    c->msr &= ~PPC_MSR_EXCEPTION_CLEAR;
+    c->pc = vector;
+}
+
+static void deliver_interrupts(PpcContext *c, bool external) {
+    const bool decrementer = ppc_decrementer_pending(c);
+    if (!(c->msr & PPC_MSR_EE))
+        return;
+    if (external && wii_read_u32(PPC_EXTERNAL_VECTOR) != 0) {
+        enter_exception(c, PPC_EXTERNAL_VECTOR, c->pc);
+    } else if (decrementer && wii_read_u32(PPC_DECREMENTER_VECTOR) != 0) {
+        ppc_decrementer_acknowledge_exception(c);
+        enter_exception(c, PPC_DECREMENTER_VECTOR, c->pc);
+    }
+}
+
+// The cycle budget bounds how many stores can run between flushes.
+#define SLICE_CYCLES  200000u
+#define HOST_SLICE_MS 20u
+#define WGP_BUFFER    (SLICE_CYCLES * 8u + 0x4000u)
+static uint8_t *s_wgp;
+
+static void flush_wgp(void) {
+    const uint32_t start = (uint32_t)(uintptr_t)s_wgp;
+    const uint32_t length = s_jit.wgp_ptr - start;
+    s_jit.wgp_ptr = start;
+    if (length)
+        wii_mmio_wgp_write(s_wgp, length);
+}
+
+// Interpret the instruction at c->pc.
+static bool interpret_one(PpcContext *c) {
+    const uint32_t pc = c->pc, word = wii_read_u32(pc);
+    ++s_session.interpreted;
+    if (ppc_interp_step(c, word) == PPC_INTERP_ILLEGAL) {
+        if (wii_read_u32(PPC_PROGRAM_VECTOR) != 0) {
+            WHBLogPrintf("guest: program exception pc=0x%08X word=0x%08X", pc, word);
+            enter_exception(c, PPC_PROGRAM_VECTOR, pc);
             return true;
+        }
+        s_session.stop = PPC_XSTOP_FAULT;
+        s_session.last_pc = pc;
+        s_session.last_word = word;
+        return false;
     }
-}
-
-// Ensure a block for `pc` exists in the cache, compiling and committing it if not.
-static XBlock *get_block(uint32_t pc) {
-    XBlock *b = cache_find(pc);
-    if (b) { s_session.cache_hits++; return b; }
-    s_session.cache_misses++;
-
-    s_len = 0;
-    if (!emit_prologue((uint32_t)(uintptr_t)s_ctx)) { s_session_status = PPC_XLATE_ERROR; return NULL; }
-    TermKind tk; uint32_t tpc, gcount; PpcInst term;
-    if (!emit_body(pc, &gcount, &tk, &tpc, &term))  { s_session_status = PPC_XLATE_ERROR; return NULL; }
-    if (!emit_epilogue((uint32_t)(uintptr_t)s_ctx)) { s_session_status = PPC_XLATE_ERROR; return NULL; }
-
-    if (s_codegen_bump + s_len * 4 > s_area_size)
-        ppc_xlate_invalidate_cache();
-    b = cache_alloc(pc);
-    if (!b) {
-        ppc_xlate_invalidate_cache();
-        b = cache_alloc(pc);
-        if (!b) { s_session_status = PPC_XLATE_ERROR; return NULL; }
-    }
-
-    uint32_t off = s_codegen_bump;
-    if (off + s_len * 4 > s_area_size) { s_session_status = PPC_XLATE_UNAVAILABLE; return NULL; }
-    if (!codegen_commit((uint8_t *)s_area + off, s_code, s_len)) {
-        s_session_status = PPC_XLATE_ERROR; return NULL;
-    }
-    s_codegen_bump = (off + s_len * 4 + 31u) & ~31u;
-
-    b->code_off = off;
-    b->guest_count = gcount;
-    b->term_kind = tk;
-    b->term_pc = tpc;
-    b->term = term;
-    uint32_t source_count = gcount + 1u;
-    if (source_count > XCACHE_SNAPSHOT_WORDS)
-        source_count = XCACHE_SNAPSHOT_WORDS;
-    b->source_count = (uint8_t)source_count;
-    for (uint32_t i = 0; i < b->source_count; ++i)
-        b->source[i] = wii_read_u32(pc + i * 4u);
-    return b;
-}
-
-static void record_transfer(const XBlock *b, const PpcContext *c) {
-    PpcXlateSession *s = &s_session;
-    if (s->transfer_count) {
-        PpcXlateTransfer *last = &s->transfers[s->transfer_count - 1u];
-        if (last->pc == b->term_pc && last->word == b->term.raw &&
-            last->target == c->pc && last->lr == c->lr &&
-            last->sp == c->gpr[1]) {
-            last->r3 = c->gpr[3];
-            ++last->repeats;
-            s->last_transfer_pc = b->term_pc;
-            s->last_transfer_word = b->term.raw;
-            s->last_transfer_target = c->pc;
-            s->last_transfer_start = b->start_pc;
-            s->last_transfer_count = b->guest_count;
-            return;
+    if (word >> 26 == 31) {
+        const uint32_t xo = (word >> 1) & 0x3FFu;
+        if (xo == 982) {          // icbi
+            const uint32_t ea = (F_A(word) ? c->gpr[F_A(word)] : 0u) + c->gpr[F_B(word)];
+            if (line_bit(ea))
+                ppc_xlate_invalidate_cache();
         }
     }
-    if (s->transfer_count == PPC_XLATE_TRANSFER_TRACE) {
-        memmove(s->transfers, s->transfers + 1,
-                (PPC_XLATE_TRANSFER_TRACE - 1u) * sizeof(s->transfers[0]));
-        --s->transfer_count;
-    }
-    s->transfers[s->transfer_count++] = (PpcXlateTransfer){
-        .pc = b->term_pc,
-        .word = b->term.raw,
-        .target = c->pc,
-        .lr = c->lr,
-        .sp = c->gpr[1],
-        .r3 = c->gpr[3],
-        .repeats = 1u,
-    };
-    s->last_transfer_pc = b->term_pc;
-    s->last_transfer_word = b->term.raw;
-    s->last_transfer_target = c->pc;
-    s->last_transfer_start = b->start_pc;
-    s->last_transfer_count = b->guest_count;
+    return true;
+}
+
+static void skip_idle(PpcContext *c) {
+    const bool ee = (c->msr & PPC_MSR_EE) != 0;
+    if (ee && (wii_mmio_irq_pending() || ppc_decrementer_pending(c)))
+        return;
+    uint64_t max_cycles = UINT64_MAX, deadline;
+    if (ee && ppc_decrementer_deadline(c, &deadline))
+        max_cycles = guest_clock_cycles_until_timebase(deadline);
+    if (max_cycles) guest_clock_skip_idle(max_cycles);
 }
 
 static void session_run(void) {
-    OSGetCodegenVirtAddrRange(&s_area, &s_area_size);
-    if (!s_area || !wii_mem_fastmem_window()) { s_session_status = PPC_XLATE_UNAVAILABLE; return; }
+    PpcContext *c = &s_jit.c;
+    void (*enter)(JitState *) = (void (*)(JitState *))(uintptr_t)s_stub_enter;
+    uint32_t resume = 0;        // host address to continue at.
+    uint32_t resume_pc = 0;
+    uint32_t polls = 0;
+    const OSTime started = OSGetTime();
 
-    if (s_cache_ctx != s_ctx) {
-        ppc_xlate_invalidate_cache();
-        s_cache_ctx = s_ctx;
-    }
-    for (uint32_t i = 0; i < XCACHE_CAP; ++i)
-        s_cache[i].exec_count = 0;
-    memset(&s_session, 0, sizeof s_session);
-    s_session.stop = PPC_XSTOP_BUDGET;
-    s_session_status = PPC_XLATE_OK;
-    PpcContext *c = s_ctx;
-    uint32_t pc = s_entry;
+    for (;;) {
+        if (c->pc == s_stop_pc) { s_session.stop = PPC_XSTOP_STOP_PC; return; }
+        if (guest_clock_at_limit()) { s_session.stop = PPC_XSTOP_TIME_LIMIT; return; }
+        if (s_session.cycles >= s_max_cycles) { s_session.stop = PPC_XSTOP_BUDGET; return; }
 
-    while (s_session.blocks_run < s_max_blocks) {
-        if (pc == s_stop) {
-            c->pc = pc;
-            s_session.stop = PPC_XSTOP_STOP_PC;
+        if (++polls % 64u == 0 && OSGetTime() - started > (OSTime)OSMillisecondsToTicks(HOST_SLICE_MS)) {
+            s_session.stop = PPC_XSTOP_BUDGET;
             return;
         }
 
         ios_ipc_update();
-        if (!take_external_interrupt(c, &pc))
-            take_decrementer_interrupt(c, &pc);
+        const bool external = wii_mmio_irq_pending();
+        deliver_interrupts(c, external);
 
-        XBlock *b = get_block(pc);
-        if (!b) return;
-
-        if (!s_large_count_logged && b->term.class == PPC_CLASS_BRANCH &&
-            b->term.branch_cond && !(b->term.branch_bo & 0x04u) &&
-            c->ctr >= 0x10000000u) {
-            s_large_count_logged = true;
-            log_large_counted_loop(b, c);
+        uint32_t host = resume;
+        if (!resume || c->pc != resume_pc) {
+            host = host_for(c->pc);
+            if (!host)
+                return;
+            host = pad_for(host);
         }
+        resume = 0;
 
-        void (*fn)(void) = (void (*)(void))(uintptr_t)((uint8_t *)s_area + b->code_off);
-        BOOL irq = OSDisableInterrupts();
-        fn();
-        OSRestoreInterrupts(irq);
-        wii_audio_advance_guest_cycles(b->guest_count);
-        s_session.blocks_run++;
-        if (++b->exec_count > s_session.hot_block_count) {
-            s_session.hot_block_count = b->exec_count;
-            s_session.hot_block_pc = b->start_pc;
+        uint64_t budget = guest_clock_cycles_until_event(), deadline;
+        if (ppc_decrementer_deadline(c, &deadline)) {
+            const uint64_t until = guest_clock_cycles_until_timebase(deadline);
+            if (until < budget) budget = until;
         }
+        if (budget > SLICE_CYCLES) budget = SLICE_CYCLES;
+        // Generated code derives the timebase from its remaining cycles without carrying into
+        // the upper word so no slice may cross that carry.
+        const uint64_t timebase = ppc_timebase(c);
+        const uint64_t to_carry = (0x100000000ull - (uint32_t)timebase) * GUEST_CLOCK_TB_DIVISOR;
+        if (budget > to_carry) budget = to_carry;
+        if (budget > s_max_cycles - s_session.cycles) budget = s_max_cycles - s_session.cycles;
 
-        switch (b->term_kind) {
-        case TERM_FALLTHROUGH:
-            pc = b->term_pc;
-            break;
-        case TERM_MMIO:
-            c->pc = b->term_pc;
-            if (service_mmio_run(c)) { s_session.stop = PPC_XSTOP_GX_WRITE; return; }
-            if (c->pc == b->term_pc) {
-                uint32_t ex = 0;
-                uint32_t nostop = b->term_pc + 2;
-                if (ppc_interp_run(c, nostop, 1, &ex) == PPC_INTERP_ILLEGAL || ex == 0) {
-                    PpcInst fi;
-                    if (!ppc_decode(wii_read_u32(b->term_pc), &fi)) fi.class = PPC_CLASS_ILLEGAL;
-                    s_session.stop = PPC_XSTOP_FAULT;
-                    s_session.last_pc = b->term_pc;
-                    s_session.last_word = wii_read_u32(b->term_pc);
-                    s_session.last_class = (uint8_t)fi.class;
-                    return;
-                }
+        s_jit.cycles = (uint32_t)budget;
+        s_jit.timebase_end = (uint32_t)timebase + (uint32_t)(budget / GUEST_CLOCK_TB_DIVISOR);
+        s_jit.timebase_upper = (uint32_t)(timebase >> 32);
+        s_jit.target = host;
+        const uint32_t *return_slot = jump_slot(c->lr);
+        s_jit.lr_host = return_slot ? *return_slot : s_stub_dispatch;
+        s_jit.small_base[0] = wii_host_address(c->gpr[R_CYCLES]);
+        s_jit.small_base[1] = wii_host_address(c->gpr[R_CTX]);
+        s_jit.irq_hint = external || c->decrementer_exception_pending;
+        enter(&s_jit);
+        ++s_session.dispatches;
+        if (s_jit.ctr_host && c->ctr == s_jit.ctr_host)
+            c->ctr = s_jit.ctr_guest;
+
+        const int32_t used = (int32_t)((uint32_t)budget - s_jit.cycles);
+        const uint32_t spent = used > 0 ? (uint32_t)used : 0u;
+        s_session.cycles += spent;
+        guest_clock_advance(spent);
+        flush_wgp();
+
+        const uint32_t generation = s_generation;
+        switch (s_jit.reason) {
+        case EXIT_LINK: {
+            const uint32_t request = *(const uint32_t *)(uintptr_t)s_jit.resume;
+            const uint32_t slot = request & ~3u;
+            host = host_for(c->pc);
+            if (!host)
+                return;
+            if (generation == s_generation) {
+                const uint32_t branch = op_b((int32_t)(host - slot)) | (request & 1u);
+                commit(slot - area_addr(0), &branch, 1);
             }
-            pc = c->pc;
             break;
-        case TERM_INTERP: {
-            c->pc = b->term_pc;
-            wii_audio_advance_guest_cycles(1);
-            if (ppc_interp_step(c, b->term.raw) == PPC_INTERP_ILLEGAL) {
-                if (take_program_exception(c, b->term_pc, &pc))
-                    continue;
-                PpcInst fi;
-                if (!ppc_decode(wii_read_u32(b->term_pc), &fi)) fi.class = PPC_CLASS_ILLEGAL;
-                s_session.stop = PPC_XSTOP_FAULT;
-                s_session.last_pc = b->term_pc;
-                s_session.last_word = wii_read_u32(b->term_pc);
-                s_session.last_class = (uint8_t)fi.class;
+        }
+        case EXIT_INTERP: {
+            const uint32_t pc = c->pc;
+            if (!interpret_one(c))
+                return;
+            if (generation == s_generation && c->pc == pc + 4u) {
+                resume = s_jit.resume;
+                resume_pc = c->pc;
+            }
+            break;
+        }
+        case EXIT_RFI:
+            if (c->pc != s_stop_pc) {
+                host = host_for(c->pc);
+                if (!host)
+                    return;
+                const uint32_t i = (c->pc >> 2) % RFI_TARGETS;
+                s_jit.rfi[i].pad = pad_for(host);
+                s_jit.rfi[i].pc = c->pc;
+            }
+            break;
+        case EXIT_IDLE:
+            skip_idle(c);
+            break;
+        case EXIT_FP:
+            enter_exception(c, PPC_FP_VECTOR, c->pc);
+            break;
+        case EXIT_FAULT: {
+            uint32_t pc;
+            if (!resolve_fault(&pc)) {
+                WHBLogPrintf("cpu_xlate: unattributed host fault at 0x%08X", s_fault_host);
+                s_status = PPC_XLATE_ERROR;
                 return;
             }
-            if (b->term.class == PPC_CLASS_BRANCH || b->term.writes_pc) {
-                record_transfer(b, c);
-            }
-            if (b->term.primary == 31 && b->term.xo == 982)
-                ppc_xlate_invalidate_cache();
-            pc = c->pc;
+            c->pc = pc;
+            if (!interpret_one(c))
+                return;
             break;
         }
+        default:
+            break;
         }
     }
-    c->pc = pc;
-    s_session.last_pc = pc;
 }
 
-static int sessionThreadEntry(int argc, const char **argv) {
+static struct {
+    OSThread    thread;
+    OSSemaphore start, done;
+    uint8_t    *stack;
+    bool        stop;
+} s_runner;
+#define RUNNER_STACK (128u * 1024u)
+
+static int runner_thread(int argc, void *argv) {
     (void)argc; (void)argv;
-    session_run();
-    return 0;
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_THREAD, OS_EXCEPTION_TYPE_DSI, on_memory_fault);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_THREAD, OS_EXCEPTION_TYPE_ALIGNMENT, on_memory_fault);
+    const bool ready = translator_init();
+    for (;;) {
+        OSWaitSemaphore(&s_runner.start);
+        if (s_runner.stop)
+            return 0;
+        if (ready)
+            session_run();
+        else
+            s_status = PPC_XLATE_UNAVAILABLE;
+        OSSignalSemaphore(&s_runner.done);
+    }
 }
 
-PpcXlateResult ppc_xlate_run(PpcContext *ctx, uint32_t entry_pc, uint32_t stop_pc,
-                             uint32_t max_blocks, PpcXlateSession *out) {
-    if (!wii_mem_fastmem_window())
-        return PPC_XLATE_UNAVAILABLE;
-
-    s_ctx = ctx;
-    s_entry = entry_pc;
-    s_stop = stop_pc;
-    s_max_blocks = max_blocks;
-    s_run_to_gx = (stop_pc == PPC_XLATE_RUN_TO_GX);
-
-    static OSThread thread;
-    const uint32_t stackSize = 128u * 1024u;
-    uint8_t *stack = memalign(16, stackSize);
-    if (!stack)
-        return PPC_XLATE_ERROR;
-
-    OSThreadAttributes affinity = (OSThreadAttributes)(1u << OSGetCodegenCore());
-    s_session_status = PPC_XLATE_ERROR;
-    if (!OSCreateThread(&thread, sessionThreadEntry, 0, NULL,
-                        stack + stackSize, stackSize, 16, affinity)) {
-        free(stack);
-        return PPC_XLATE_ERROR;
+static bool start_runner(void) {
+    if (s_runner.stack)
+        return true;
+    s_runner.stack = memalign(16, RUNNER_STACK);
+    if (!s_runner.stack)
+        return false;
+    OSInitSemaphore(&s_runner.start, 0);
+    OSInitSemaphore(&s_runner.done, 0);
+    s_runner.stop = false;
+    if (!OSCreateThread(&s_runner.thread, runner_thread, 0, NULL, s_runner.stack + RUNNER_STACK,
+                        RUNNER_STACK, 16, (OSThreadAttributes)(1u << OSGetCodegenCore()))) {
+        free(s_runner.stack);
+        s_runner.stack = NULL;
+        return false;
     }
-    OSResumeThread(&thread);
-    int ret = 0;
-    OSJoinThread(&thread, &ret);
-    free(stack);
+    OSSetThreadName(&s_runner.thread, "guest");
+    OSResumeThread(&s_runner.thread);
+    return true;
+}
 
+PpcXlateResult ppc_xlate_run(PpcContext *ctx, uint32_t stop_pc, uint64_t max_cycles,
+                             PpcXlateSession *out) {
+    if (!s_wgp) {
+        s_wgp = memalign(32, WGP_BUFFER);
+        if (!s_wgp)
+            return PPC_XLATE_ERROR;
+    }
+    if (!start_runner())
+        return PPC_XLATE_ERROR;
+    if (stop_pc != s_stop_pc)
+        ppc_xlate_invalidate_cache();
+    memset(&s_session, 0, sizeof s_session);
+    s_jit.c = *ctx;
+    s_jit.wgp_ptr = (uint32_t)(uintptr_t)s_wgp;
+    s_jit.dirty_page = (uint32_t)(uintptr_t)g_wii_dirty.page;
+    s_stop_pc = stop_pc;
+    s_max_cycles = max_cycles;
+    s_status = PPC_XLATE_OK;
+    OSSignalSemaphore(&s_runner.start);
+    OSWaitSemaphore(&s_runner.done);
+
+    *ctx = s_jit.c;
     if (out)
         *out = s_session;
-    return s_session_status;
+    return s_status;
 }
 
-// Self test
-static bool ctx_equal(const PpcContext *a, const PpcContext *b) {
-    for (int i = 0; i < 32; ++i)
-        if (a->gpr[i] != b->gpr[i]) return false;
-    for (int i = 0; i < 32; ++i)
-        if (a->fpr[i].u != b->fpr[i].u) return false;
-    return a->cr == b->cr && a->xer == b->xer && a->lr == b->lr && a->ctr == b->ctr;
+void ppc_xlate_shutdown(void) {
+    if (s_runner.stack) {
+        s_runner.stop = true;
+        OSSignalSemaphore(&s_runner.start);
+        OSJoinThread(&s_runner.thread, NULL);
+        free(s_runner.stack);
+        s_runner.stack = NULL;
+    }
+    s_ready = false;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        if (!s_jump_backing[i])
+            continue;
+        const uint32_t host = JUMP_WINDOW + kJumpBanks[i].phys;
+        OSUnmapMemory(host, kJumpBanks[i].size);
+        OSFreeVirtAddr(host, kJumpBanks[i].size);
+        free(s_jump_backing[i]);
+        s_jump_backing[i] = NULL;
+    }
 }
 
-static void seed_common(PpcContext *ctx) {
-    memset(ctx, 0, sizeof *ctx);
-    ctx->fpr[1].d = 2.5;
-    ctx->fpr[2].d = 4.0;
+// Self test: run each guest program through the interpreter and the translator from the same
+// state, then verify both are identical
+static const uint32_t kTestAlu[] = {
+    0x3C601234, 0x60635678, 0x39A0FFFB, 0x39C0004D, 0x39E00003, 0x7C701B78, 0x3A308000,
+    0x38400009, 0x7DCE6A14, 0x7DEF71D6, 0x7E0F8050, 0x7C908814, 0x7CAE7914, 0x20CD000A,
+    0x7CE20194, 0x506E442E, 0x55CF28F8, 0x7DD07BB8, 0x7E111E70, 0x7E280034, 0x7D2D00D0,
+    0x7D4313D6, 0x7D637B96, 0x2E0E0005, 0x7D0E7840, 0x7C0D1000, 0x7D800026, 0x7C618120,
+    0x7E400026, 0x4C201382, 0x4CC63182, 0x7E600026, 0x7C8103A6, 0x7E8102A6, 0x7DE903A6,
+    0x7EA902A6, 0x71D600FF, 0x66378000, 0x7E180774, 0x7C791030, 0x7DDA8279, 0x1F6EFFF9,
+    0x7F838016,
+};
+static const uint32_t kTestMem[] = {
+    0x3C609000, 0x60632000, 0x3C80D000, 0x60842000, 0x3CA01000, 0x60A52000, 0x3CC089AB,
+    0x60C6CDEF, 0x90C30000, 0x80E40000, 0xA1050002, 0xA9230000, 0x89440001, 0x94630010,
+    0x9463FFF0, 0x85630010, 0x39800008, 0x7CC3612E, 0x7DA3642C, 0x7DA3672C, 0x7DC3622E,
+    0x7DE362AE, 0x91C3000C, 0x7DE361AE, 0x7E03606E, 0x7C711B78, 0x92110004, 0x82430004,
+    0x3A310004, 0x82710000, 0x96310004, 0x82910000, 0xBDA30040, 0x39A00000, 0x39C00000,
+    0x3A000000, 0x3BE00000, 0xB9A30040, 0x82A03100, 0x98C30020, 0x8EC30020, 0xB0C30002,
+    0xA6E30002, 0x3B000040, 0x7F181A14, 0x7C00C7EC, 0x83380004, 0x3B400008, 0x7C7B1B78,
+    0x7F5BD06E, 0x39C00008, 0x7C7C1B78, 0x7DDC706E, 0x3BA0000C, 0x7C6F1B78, 0x7FAFEAEE,
+};
+static const uint32_t kTestFlow[] = {
+    0x38800000, 0x38A00005, 0x7CA903A6, 0x38C00000, 0x38C60001, 0x7C843214, 0x4200FFF8,
+    0x48000029, 0x2E040064, 0x41910008, 0x38E00001, 0x2C04001E, 0x41820008, 0x39000008,
+    0x392A005C, 0x7D2903A6, 0x4E800420, 0x7D6802A6, 0x7C842214, 0x2C04001E, 0x4D820020,
+    0x3980000C, 0x4E800020, 0x39C00003, 0x7DCF7378, 0x35CEFFFF, 0x7DEF7214, 0x4082FFF8,
+    0x48000008, 0x3A000063, 0x7E2000A6, 0x62310000, 0x7E200124, 0x7DF143A6, 0x7E5142A6,
+};
+static const uint32_t kTestFp[] = {
+    0x3C609000, 0x60632100, 0x3C804040, 0x90830000, 0x3CA04000, 0x90A30004, 0x3CC00004,
+    0x60C60004, 0x7CD2E3A6, 0xE0230000, 0x1041082A, 0x10620872, 0xF0630008, 0xF043A010,
+    0xC0830000, 0xC8A30008, 0xECC40132, 0xFCE0301E, 0xD8E30018, 0x38E0001C, 0x60000000,
+    0x81030008, 0x8123000C, 0x8143001C, 0x89630010, 0x7CE33FAE, 0x8183001C, 0xFE043040,
+    0x7DC00026,
+};
+static const uint32_t kTestHw[] = {
+    0x3C609000, 0x60632200, 0x38E00002, 0x7CE903A6, 0x38A000A5, 0x80830000, 0x98A40000,
+    0x90640000, 0x38630004, 0x4200FFF0, 0x3CC0CC01, 0x90A68000, 0x3D00CD00, 0x39286C00,
+    0x90A90008, 0x81490008, 0x3D60E000, 0x90AB0040, 0x818B0040, 0x39A00010, 0x99A68000,
+    0x90A68000, 0x39C68000, 0xF0AE0000, 0xD0CE0000, 0xD8E68000, 0x39E00000, 0x7D0F77AE,
+    0x7D2E7D2E, 0x114F700E,
+};
+static const uint32_t kTestStack[] = {
+    0x3C209000, 0x60212400, 0x3A400055, 0x39C00044, 0x7C3F0B78, 0x9421FFC0, 0x9241003C,
+    0x91C10038, 0xBF410020, 0x38610010, 0x90230000, 0x80810010, 0x7C320B78, 0x92520014,
+    0x84B20004, 0x7CC19050, 0x7CE19214, 0x7C019040, 0x7D000026, 0x3920FFE0, 0x7C21496E,
+    0x91210008, 0x80210000, 0x8141FFE8, 0x7C2B0B78, 0x542C0034, 0xBB410020, 0x81C10038,
+    0x8241003C, 0x38210040, 0x7DFF0850, 0x3E00E000, 0x3A200077, 0x92300040, 0x82700040,
+    0x9421FFF0, 0x82810000, 0x80210000,
+};
+
+static const uint32_t kTestCalls[] = {
+    0x7FE802A6, 0x3D609000, 0x616B2100, 0x3A800003, 0x38800000, 0x38AA007C, 0x48000065,
+    0x48000085, 0x7CA903A6, 0x4E800421, 0x7CC902A6, 0x4E800421, 0x7CA803A6, 0x38E00007,
+    0x7CE903A6, 0x4E800021, 0x7D0902A6, 0x7D2802A6, 0x48000081, 0x48000085, 0x3694FFFF,
+    0x4082FFC4, 0x39200004, 0x7D2903A6, 0x4800001D, 0x85AB0004, 0x4200FFF8, 0x7FE803A6,
+    0x7D8802A6, 0x7DC902A6, 0x48000060, 0x38840001, 0x4E800020, 0x2C040005, 0x4D800020,
+    0x38840064, 0x2C040032, 0x4D810020, 0x388403E8, 0x4E800020, 0x7C0802A6, 0x900B0040,
+    0x91AB0044, 0x4BFFFFD1, 0x4BFFFFD5, 0x800B0040, 0x81AB0044, 0x7C0803A6, 0x38840002,
+    0x4E800020, 0x38840003, 0x4BFFFFB0, 0x7CA903A6, 0x4E800420,
+};
+
+#define TEST_CODE 0x80006000u
+#define TEST_DATA 0x90002000u
+#define TEST_DATA_SIZE 0x400u
+
+static void seed_test(PpcContext *c, uint32_t end) {
+    memset(c, 0, sizeof *c);
+    for (uint32_t i = 0; i < TEST_DATA_SIZE; i += 4u)
+        wii_write_u32(TEST_DATA + i, i * 0x01030507u);
+    wii_write_u32(TEST_DATA + 0x200u, TEST_DATA + 0x300u);
+    wii_write_u32(TEST_DATA + 0x204u, WII_MMIO_WGP_EA);
+    wii_mmio_reset();
+    for (uint32_t i = 0; i < 32u; ++i) {
+        c->gpr[i] = 0x01010101u * i;
+        c->fpr[i].d = c->ps1[i] = (double)i;
+    }
+    c->gpr[10] = TEST_CODE;
+    c->msr = PPC_MSR_FP;
+    c->pc = TEST_CODE;
+    c->lr = end;
 }
 
-bool ppc_xlate_identity_selftest(void) {
-    // li r3,100 | li r4,7 | mullw r5,r3,r4 | addi r5,r5,5 |
-    // addic r10,r3,-1 | subfe r3,r10,r3 | addze/addme/subfze/subfme | fmul f3,f1,f2
-    static const uint32_t block[] = {
-        0x38600064, 0x38800007, 0x7CA321D6, 0x38A50005,
-        0x3143FFFF, 0x7C6A1910, 0x7C830194, 0x7CA301D4,
-        0x7CC30190, 0x7CE301D0, 0xFC6100B2,
-    };
-    const uint32_t pc = 0x80004000;
+static bool compare_test(const char *name, const uint32_t *code, uint32_t bytes) {
+    static uint8_t want_memory[TEST_DATA_SIZE], got_memory[TEST_DATA_SIZE];
+    static uint8_t want_wgp[64];
+    const uint32_t end = TEST_CODE + bytes;
+    PpcContext want, got;
+    uint32_t executed, want_length, got_length;
 
-    PpcContext want; seed_common(&want);
-    want.pc = pc;
-    for (size_t i = 0; i < sizeof block / sizeof block[0]; ++i)
-        wii_write_u32(pc + (uint32_t)i * 4, block[i]);
-    uint32_t executed = 0;
-    if (ppc_interp_run(&want, pc + sizeof block, 32, &executed) != PPC_INTERP_STOP) {
-        WHBLogPrint("cpu_xlate: identity oracle did not reach block end");
+    wii_mem_write(TEST_CODE, code, bytes);
+    seed_test(&want, end);
+    if (ppc_interp_run(&want, end, 1000, &executed) != PPC_INTERP_STOP) {
+        WHBLogPrintf("cpu_xlate: %s oracle stopped at 0x%08X", name, want.pc);
         return false;
     }
-
-    PpcContext got; seed_common(&got);
-    PpcXlateResult r = ppc_xlate_run_block(&got, pc, block, sizeof block / sizeof block[0]);
-    if (r != PPC_XLATE_OK) {
-        WHBLogPrintf("cpu_xlate: identity block build/run failed (%d)", r);
+    wii_mem_read(want_memory, TEST_DATA, TEST_DATA_SIZE);
+    const uint8_t *wgp = wii_mmio_wgp_data(&want_length);
+    if (want_length > sizeof want_wgp)
         return false;
-    }
+    memcpy(want_wgp, wgp, want_length);
 
-    WHBLogPrintf("cpu_xlate: identity block core=%u built=%uB ran OK",
-                 OSGetCodegenCore(), s_len * 4);
-    if (!ctx_equal(&want, &got) || want.gpr[3] != 1 || want.gpr[4] != 2 ||
-        want.gpr[5] != 0 || want.gpr[6] != 0xFFFFFFFFu || want.gpr[7] != 0xFFFFFFFDu ||
-        (want.xer & 0x20000000u) == 0) {
-        WHBLogPrintf("cpu_xlate: identity r5 got=%u want=%u f3 got=%d/1000 want=%d/1000 MISMATCH",
-                     got.gpr[5], want.gpr[5],
-                     (int)(got.fpr[3].d * 1000.0), (int)(want.fpr[3].d * 1000.0));
-        return false;
-    }
-
-    static const uint32_t reserved_source[] = {0x7CA3F214};  // add r5,r3,r30
-    if (emit_block(reserved_source, 1) != PPC_XLATE_UNSUPPORTED) {
-        WHBLogPrint("cpu_xlate: reserved rB was emitted");
-        return false;
-    }
-    return true;
-}
-
-bool ppc_xlate_memblock_selftest(void) {
-    if (!wii_mem_fastmem_window()) {
-        WHBLogPrint("cpu_xlate: memblock scheme=a window UNAVAILABLE");
-        return false;
-    }
-
-    // Seed source data at a cached MEM2 EA and an uncached MEM1 EA.
-    const uint32_t src2 = 0x90002000;   // MEM2
-    wii_write_u32(src2 + 0, 0xDEADBEEFu);
-    union { uint64_t u; double d; } dv = {.d = 3.5};
-    wii_write_u64(src2 + 8, dv.u);
-    wii_write_u32(0xC0001000u, 0);      // clear the MEM1 store target
-
-    // lis r3,0x9000 | ori r3,r3,0x2000 -> r3 = 0x90002000
-    // lwz r4,0(r3)          load word from MEM2 cached
-    // lfd f1,8(r3)          load double from MEM2 cached
-    // lis r5,0xC000 | ori r5,r5,0x1000 -> r5 = 0xC0001000  (MEM1 uncached alias)
-    // stw r4,0(r5)          store word to MEM1 uncached
-    // stfd f1,16(r5)        store double to MEM1 uncached
-    static const uint32_t block[] = {
-        0x3C609000, 0x60632000, 0x80830000, 0xC8230008,
-        0x3CA0C000, 0x60A51000, 0x90A50000, 0xD82A0010,
-    };
-    const uint32_t pc = 0x80005000;
-
-    PpcContext want; memset(&want, 0, sizeof want);
-    want.pc = pc;
-    for (size_t i = 0; i < sizeof block / sizeof block[0]; ++i)
-        wii_write_u32(pc + (uint32_t)i * 4, block[i]);
-    uint32_t executed = 0;
-    if (ppc_interp_run(&want, pc + sizeof block, 32, &executed) != PPC_INTERP_STOP) {
-        WHBLogPrint("cpu_xlate: memblock oracle did not reach block end");
-        return false;
-    }
-    // Snapshot the memory the oracle wrote then reset those cells so the translated
-    // run must reproduce them.
-    uint32_t want_w = wii_read_u32(0xC0001000u);
-    uint64_t want_d = wii_read_u64(0xC0001010u);
-    wii_write_u32(0xC0001000u, 0);
-    wii_write_u64(0xC0001010u, 0);
-
-    PpcContext got; memset(&got, 0, sizeof got);
-    PpcXlateResult r = ppc_xlate_run_block(&got, pc, block, sizeof block / sizeof block[0]);
-    if (r != PPC_XLATE_OK) {
-        WHBLogPrintf("cpu_xlate: memblock build/run failed (%d)", r);
-        return false;
-    }
-    WHBLogPrint("cpu_xlate: memblock scheme=a ok");
-
-    uint32_t got_w = wii_read_u32(0xC0001000u);
-    uint64_t got_d = wii_read_u64(0xC0001010u);
-    if (!ctx_equal(&want, &got) || got_w != want_w || got_d != want_d) {
-        WHBLogPrintf("cpu_xlate: memblock r4 got=0x%08X want=0x%08X mem@0xC0001000 got=0x%08X want=0x%08X MISMATCH",
-                     got.gpr[4], want.gpr[4], got_w, want_w);
-        return false;
-    }
-
-    static const uint32_t update_block[] = {
-        0x3C60C000, 0x60631000, 0x7C0018AC, 0x94630004, 0x84A30004,
-    };
-    const uint32_t update_pc = 0x80005100u;
-    wii_write_u32(0xC0001004u, 0);
-    wii_write_u32(0xC0001008u, 0x11223344u);
-    PpcContext update_want; memset(&update_want, 0, sizeof update_want);
-    update_want.pc = update_pc;
-    for (size_t i = 0; i < sizeof update_block / sizeof update_block[0]; ++i)
-        wii_write_u32(update_pc + (uint32_t)i * 4, update_block[i]);
-    if (ppc_interp_run(&update_want, update_pc + sizeof update_block, 32, &executed) !=
-        PPC_INTERP_STOP) {
-        WHBLogPrint("cpu_xlate: update form oracle did not reach block end");
-        return false;
-    }
-    uint32_t update_store = wii_read_u32(0xC0001004u);
-    wii_write_u32(0xC0001004u, 0);
-
-    PpcContext update_got; memset(&update_got, 0, sizeof update_got);
-    r = ppc_xlate_run_block(&update_got, update_pc, update_block,
-                            sizeof update_block / sizeof update_block[0]);
-    if (r != PPC_XLATE_OK || !ctx_equal(&update_want, &update_got) ||
-        wii_read_u32(0xC0001004u) != update_store) {
-        WHBLogPrintf("cpu_xlate: update form translation failed r=%d r3=0x%08X r5=0x%08X",
-                     r, update_got.gpr[3], update_got.gpr[5]);
-        return false;
-    }
-
-    const uint32_t dcbz_ea = 0x90002040u;
-    for (uint32_t o = 0; o < 32u; o += 4u)
-        wii_write_u32(dcbz_ea + o, 0xA5A5A5A5u);
-    static const uint32_t dcbz_block[] = {
-        0x7C001FEC,  // dcbz 0,r3
-        0x10061FEC,  // dcbz_l r6,r3
-    };
-    const uint32_t dcbz_pc = 0x80005200u;
-    wii_write_u32(dcbz_pc, dcbz_block[0]);
-    PpcContext dz; memset(&dz, 0, sizeof dz);
-    dz.gpr[3] = dcbz_ea;
-    dz.gpr[0] = 0x12345678u;
-    dz.gpr[12] = 0x9ABCDEF0u;
-    dz.cr = 0xA5A5A5A5u;
-    if (ppc_xlate_run_block(&dz, dcbz_pc, dcbz_block,
-                            sizeof dcbz_block / sizeof dcbz_block[0]) != PPC_XLATE_OK) {
-        WHBLogPrint("cpu_xlate: dcbz block build/run failed");
-        return false;
-    }
-    for (uint32_t o = 0; o < 32u; o += 4u) {
-        if (wii_read_u32(dcbz_ea + o) != 0) {
-            WHBLogPrintf("cpu_xlate: dcbz did not zero +%u", o);
+    bool ok = true;
+    for (uint32_t pass = 0; pass < 2u; ++pass) {
+        PpcXlateSession session;
+        seed_test(&got, end);
+        ppc_xlate_invalidate_cache();
+        const PpcXlateResult r = ppc_xlate_run(&got, end, 100000, &session);
+        if (r != PPC_XLATE_OK || session.stop != PPC_XSTOP_STOP_PC) {
+            WHBLogPrintf("cpu_xlate: %s run r=%d stop=%d pc=0x%08X", name, r, session.stop, got.pc);
             return false;
         }
+        wii_mem_read(got_memory, TEST_DATA, TEST_DATA_SIZE);
+        for (uint32_t i = 0; i < 32u; ++i) {
+            if (got.gpr[i] != want.gpr[i]) {
+                WHBLogPrintf("cpu_xlate: %s r%u got=%08X want=%08X", name, i, got.gpr[i], want.gpr[i]);
+                ok = false;
+            }
+            if (got.fpr[i].u != want.fpr[i].u || got.ps1[i] != want.ps1[i]) {
+                WHBLogPrintf("cpu_xlate: %s f%u got=%016llX want=%016llX", name, i,
+                             (unsigned long long)got.fpr[i].u, (unsigned long long)want.fpr[i].u);
+                ok = false;
+            }
+        }
+        if (got.cr != want.cr || got.xer != want.xer || got.lr != want.lr || got.ctr != want.ctr) {
+            WHBLogPrintf("cpu_xlate: %s cr %08X/%08X xer %08X/%08X lr %08X/%08X ctr %08X/%08X", name,
+                         got.cr, want.cr, got.xer, want.xer, got.lr, want.lr, got.ctr, want.ctr);
+            ok = false;
+        }
+        for (uint32_t i = 0; i < TEST_DATA_SIZE; ++i) {
+            if (got_memory[i] != want_memory[i]) {
+                WHBLogPrintf("cpu_xlate: %s memory +0x%X got=%02X want=%02X", name, i,
+                             got_memory[i], want_memory[i]);
+                ok = false;
+                break;
+            }
+        }
+        wgp = wii_mmio_wgp_data(&got_length);
+        if (got_length != want_length || memcmp(wgp, want_wgp, want_length) != 0) {
+            WHBLogPrintf("cpu_xlate: %s write-gather %u/%u bytes", name, got_length, want_length);
+            ok = false;
+        }
     }
-
-    if (dz.gpr[0] != 0x12345678u || dz.gpr[12] != 0x9ABCDEF0u || dz.cr != 0xA5A5A5A5u) {
-        WHBLogPrintf("cpu_xlate: dcbz clobbered r0=%08X r12=%08X cr=%08X",
-                     dz.gpr[0], dz.gpr[12], dz.cr);
-        return false;
-    }
-    return true;
-}
-
-bool ppc_xlate_branch_selftest(void) {
-    // A counted bdnz loop (acc = 1+..+5), a bl/blr call that doubles it, and a
-    // computed bctr into a final block.
-    static const uint32_t prog[] = {
-        0x38800000, 0x38a00005, 0x7ca903a6, 0x38c00000, 0x38c60001, 0x7c843214,
-        0x4200fff8, 0x48000011, 0x38ea0034, 0x7ce903a6, 0x4e800420, 0x7c842214,
-        0x4e800020, 0x7c642214, 0x48000004, 0x60000000,
-    };
-    const uint32_t base = 0x80006000u;
-    const uint32_t stop = base + 0x3c;   // `theend`
-    for (size_t i = 0; i < sizeof prog / sizeof prog[0]; ++i)
-        wii_write_u32(base + (uint32_t)i * 4, prog[i]);
-
-    PpcContext want; memset(&want, 0, sizeof want);
-    want.pc = base; want.gpr[10] = base;
-    uint32_t ex = 0;
-    if (ppc_interp_run(&want, stop, 256, &ex) != PPC_INTERP_STOP) {
-        WHBLogPrint("cpu_xlate: branch oracle did not reach stop");
-        return false;
-    }
-
-    PpcContext got; memset(&got, 0, sizeof got);
-    got.pc = base; got.gpr[10] = base;
-    PpcXlateSession s;
-    PpcXlateResult r = ppc_xlate_run(&got, base, stop, 256, &s);
-    if (r != PPC_XLATE_OK || s.stop != PPC_XSTOP_STOP_PC) {
-        WHBLogPrintf("cpu_xlate: branch run failed (r=%d stop=%d)", r, (int)s.stop);
-        return false;
-    }
-    WHBLogPrintf("cpu_xlate: block-cache hits=%u misses=%u", s.cache_hits, s.cache_misses);
-    if (s.cache_hits == 0) {
-        WHBLogPrint("cpu_xlate: branch loop never re-hit a cached block");
-        return false;
-    }
-    if (!ctx_equal(&want, &got)) {
-        WHBLogPrintf("cpu_xlate: branches r3 got=%u want=%u r4 got=%u want=%u ctr got=%u want=%u MISMATCH",
-                     got.gpr[3], want.gpr[3], got.gpr[4], want.gpr[4], got.ctr, want.ctr);
-        return false;
-    }
-    return true;
-}
-
-bool ppc_xlate_interrupt_selftest(void) {
-    wii_mmio_reset();
-    wii_write_u32(PPC_PROGRAM_VECTOR, 0x4E800020u);
-    PpcContext c;
-    memset(&c, 0, sizeof c);
-    c.msr = PPC_MSR_EE | PPC_MSR_PR | 0x00002000u;
-    uint32_t pc = 0x80005678u;
-    bool took = take_program_exception(&c, pc, &pc);
-    bool ok = took && pc == PPC_PROGRAM_VECTOR && c.pc == PPC_PROGRAM_VECTOR &&
-              c.srr0 == 0x80005678u && c.srr1 == (PPC_MSR_EE | PPC_MSR_PR | 0x00002000u) &&
-              !(c.msr & (PPC_MSR_EE | PPC_MSR_PR));
-    if (!ok)
-        WHBLogPrintf("cpu_xlate: program exception delivery failed took=%d pc=%08X srr0=%08X",
-                     took, pc, c.srr0);
-
-    const uint32_t program_fault = 0x80007900u;
-    const uint32_t program_stop = program_fault + 4u;
-    wii_write_u32(program_fault, 0);
-    wii_write_u32(PPC_PROGRAM_VECTOR, 0x7C9A03A6u);      // mtsrr0 r4
-    wii_write_u32(PPC_PROGRAM_VECTOR + 4u, 0x4C000064u); // rfi
-    memset(&c, 0, sizeof c);
-    c.pc = program_fault;
-    c.gpr[4] = program_stop;
-    c.msr = PPC_MSR_EE | PPC_MSR_PR | 0x00002000u;
-    PpcXlateSession program_session;
-    PpcXlateResult program_result = ppc_xlate_run(&c, program_fault, program_stop, 16,
-                                                   &program_session);
-    ok &= program_result == PPC_XLATE_OK && program_session.stop == PPC_XSTOP_STOP_PC &&
-          c.pc == program_stop && c.srr0 == program_stop;
-    if (!(program_result == PPC_XLATE_OK && program_session.stop == PPC_XSTOP_STOP_PC &&
-          c.pc == program_stop && c.srr0 == program_stop))
-        WHBLogPrintf("cpu_xlate: program exception run failed r=%d stop=%d pc=%08X srr0=%08X",
-                     program_result, (int)program_session.stop, c.pc, c.srr0);
-
-    wii_write_u32(PPC_EXTERNAL_VECTOR, 0x4E800020u);
-    uint32_t di0 = (1u << 28) | (240u << 16) | 430u;
-    wii_mmio_write(WII_VI_BASE + WII_VI_DISPLAY_INT_0, di0, 4);
-    wii_mmio_write(WII_MMIO_PI_INTMR, WII_MMIO_PI_VI, 4);
-    wii_vi_tick_vblank();
-
-    memset(&c, 0, sizeof c);
-    c.msr = PPC_MSR_EE | 0x00002000u;
-    pc = 0x80001234u;
-    took = take_external_interrupt(&c, &pc);
-    ok &= took && pc == PPC_EXTERNAL_VECTOR && c.pc == PPC_EXTERNAL_VECTOR &&
-              c.srr0 == 0x80001234u && c.srr1 == (PPC_MSR_EE | 0x00002000u) &&
-              !(c.msr & PPC_MSR_EE);
-    if (!ok)
-        WHBLogPrintf("cpu_xlate: external interrupt delivery failed took=%d pc=%08X srr0=%08X",
-                     took, pc, c.srr0);
-
-    memset(&c, 0, sizeof c);
-    c.msr = PPC_MSR_EE | 0x00002000u;
-    c.decrementer = -1;
-    c.decrementer_exception_pending = true;
-    pc = 0x80005678u;
-    took = take_decrementer_interrupt(&c, &pc);
-    ok &= took && pc == PPC_DECREMENTER_VECTOR && c.pc == PPC_DECREMENTER_VECTOR &&
-          c.srr0 == 0x80005678u && c.srr1 == (PPC_MSR_EE | 0x00002000u) &&
-          !(c.msr & PPC_MSR_EE) && !ppc_decrementer_pending(&c);
-    if (!ok)
-        WHBLogPrintf("cpu_xlate: decrementer interrupt delivery failed took=%d pc=%08X srr0=%08X",
-                     took, pc, c.srr0);
-
-    wii_write_u32(PPC_PROGRAM_VECTOR, 0);
-    wii_write_u32(PPC_EXTERNAL_VECTOR, 0);
-    wii_mmio_reset();
     return ok;
 }
 
-// MMIO/lowmem trap routing
-static int      s_bp_calls;
-static uint8_t  s_bp_cmd;
-static void mmio_on_bp(void *u, uint8_t cmd, uint32_t val) {
-    (void)u; (void)val; s_bp_calls++; s_bp_cmd = cmd;
+static bool exception_test(void) {
+    static const uint32_t code[] = {0xFC20102Au, 0x60000000u};          // fadd f1,f0,f2
+    static const uint32_t handler[] = {0x38600007u, 0x7C7A02A6u, 0x7C9B02A6u, 0x60842000u,
+                                       0x7C9B03A6u, 0x4C000064u};
+    PpcContext c;
+    PpcXlateSession session;
+    const uint32_t end = TEST_CODE + sizeof code;
+    wii_mem_write(TEST_CODE, code, sizeof code);
+    wii_mem_write(PPC_FP_VECTOR, handler, sizeof handler);  // read srr0/1, set FP, rfi
+    seed_test(&c, end);
+    c.msr = PPC_MSR_EE;
+    ppc_xlate_invalidate_cache();
+    const PpcXlateResult r = ppc_xlate_run(&c, end, 100000, &session);
+    bool ok = r == PPC_XLATE_OK && session.stop == PPC_XSTOP_STOP_PC && c.gpr[3] == TEST_CODE &&
+              c.gpr[4] == (PPC_MSR_EE | PPC_MSR_FP) && c.fpr[1].d == 2.0 &&
+              c.msr == (PPC_MSR_EE | PPC_MSR_FP);
+    if (!ok)
+        WHBLogPrintf("cpu_xlate: fp-unavailable r=%d stop=%d pc=%08X r3=%08X r4=%08X msr=%08X", r,
+                     session.stop, c.pc, c.gpr[3], c.gpr[4], c.msr);
+
+    static const uint32_t patch[] = {0x90A40000u, 0x7C0027ACu, 0x38600001u, 0x4E800020u};
+    const uint32_t routine = TEST_CODE + 8u;                 // li r3,1 ; blr
+    wii_mem_write(TEST_CODE, patch, sizeof patch);
+    ppc_xlate_invalidate_cache();
+    seed_test(&c, end + 0x100u);
+    c.pc = routine;
+    ok &= ppc_xlate_run(&c, end + 0x100u, 1000, &session) == PPC_XLATE_OK && c.gpr[3] == 1u;
+    c.pc = TEST_CODE;
+    c.gpr[4] = routine;
+    c.gpr[5] = 0x38600002u;                                  // li r3,2
+    const PpcXlateResult patched = ppc_xlate_run(&c, end + 0x100u, 1000, &session);
+    if (patched != PPC_XLATE_OK || wii_read_u32(routine) != 0x38600002u) {
+        WHBLogPrintf("cpu_xlate: icbi run r=%d", patched);
+        ok = false;
+    }
+    c.pc = routine;
+    ppc_xlate_run(&c, end + 0x100u, 1000, &session);
+    if (c.gpr[3] != 2u) {
+        WHBLogPrintf("cpu_xlate: icbi left stale code, r3=%u", c.gpr[3]);
+        ok = false;
+    }
+    for (uint32_t i = 0; i < sizeof handler; i += 4u)
+        wii_write_u32(PPC_FP_VECTOR + i, 0);
+    return ok;
 }
 
-bool ppc_xlate_mmio_selftest(void) {
-    // Translated block bursts a GX command stream (NOP, BP-load, NOP)
-    // into the write-gather pipe
-    wii_mmio_reset();
-    static const uint32_t wgp[] = {
-        0x3c60cc00, 0x60638000, 0x38800000, 0x38a00061, 0x38c00041,
-        0x98830000, 0x98a30000, 0x98c30000, 0x98830000, 0x98830000, 0x98830000, 0x98830000,
-        0x4e800020,
-    };
-    const uint32_t base = 0x80007000u;
-    const uint32_t stop = base + (uint32_t)sizeof wgp;   // blr returns to the sentinel
-    for (size_t i = 0; i < sizeof wgp / sizeof wgp[0]; ++i)
-        wii_write_u32(base + (uint32_t)i * 4, wgp[i]);
-
-    PpcContext c; memset(&c, 0, sizeof c);
-    c.pc = base; c.lr = stop;
-    PpcXlateSession s;
-    PpcXlateResult r = ppc_xlate_run(&c, base, stop, 64, &s);
-    if (r != PPC_XLATE_OK) {
-        WHBLogPrintf("cpu_xlate: mmio wgp run failed (%d)", r);
-        return false;
-    }
-
-    uint32_t wlen = 0;
-    const uint8_t *wdata = wii_mmio_wgp_data(&wlen);
-    if (wlen != 7) {
-        WHBLogPrintf("cpu_xlate: mmio wgp captured %u bytes (want 7)", wlen);
-        return false;
-    }
-    s_bp_calls = 0; s_bp_cmd = 0;
-    GXFifoState st; gx_fifo_state_reset(&st);
-    GXFifoSink sink; memset(&sink, 0, sizeof sink);
-    sink.on_bp = mmio_on_bp;
-    gx_fifo_run(&st, wdata, wlen, &sink, NULL);
-    if (s_bp_calls != 1 || s_bp_cmd != 0x41) {
-        WHBLogPrintf("cpu_xlate: mmio gx_fifo bp_calls=%d cmd=0x%02X (want 1 / 0x41)",
-                     s_bp_calls, s_bp_cmd);
-        return false;
-    }
-    WHBLogPrint("cpu_xlate: mmio scheme=wgp+ipc ok");
-
-    wii_mmio_reset();
-    static const uint32_t psq_wgp[] = {
-        0x3C60CC00, 0x60638000, 0xF0430000, 0x4E800020,
-    };
-    const uint32_t psq_base = 0x80007040u;
-    const uint32_t psq_stop = psq_base + (uint32_t)sizeof psq_wgp;
-    for (size_t i = 0; i < sizeof psq_wgp / sizeof psq_wgp[0]; ++i)
-        wii_write_u32(psq_base + (uint32_t)i * 4, psq_wgp[i]);
-    PpcContext psc; memset(&psc, 0, sizeof psc);
-    psc.pc = psq_base;
-    psc.lr = psq_stop;
-    psc.fpr[2].d = 1.0;
-    psc.ps1[2] = 2.0;
-    r = ppc_xlate_run(&psc, psq_base, psq_stop, 64, &s);
-    wdata = wii_mmio_wgp_data(&wlen);
-    if (r != PPC_XLATE_OK || wlen != 8 ||
-        memcmp(wdata, "\x3F\x80\x00\x00\x40\x00\x00\x00", 8) != 0) {
-        WHBLogPrintf("cpu_xlate: interpreted psq WGP failed r=%d len=%u", r, wlen);
-        return false;
-    }
-
-    wii_mmio_reset();
-    wii_write_u32(0x90002000u, WII_MMIO_WGP_EA);
-    static const uint32_t indirect_wgp[] = {
-        0x3C609000, 0x80832000, 0x38A000A5, 0x98A40000, 0x4E800020,
-    };
-    const uint32_t indirect_base = 0x80007060u;
-    const uint32_t indirect_stop = indirect_base + (uint32_t)sizeof indirect_wgp;
-    for (size_t i = 0; i < sizeof indirect_wgp / sizeof indirect_wgp[0]; ++i)
-        wii_write_u32(indirect_base + (uint32_t)i * 4, indirect_wgp[i]);
-    PpcContext iwc; memset(&iwc, 0, sizeof iwc);
-    iwc.pc = indirect_base;
-    iwc.lr = indirect_stop;
-    r = ppc_xlate_run(&iwc, indirect_base, indirect_stop, 64, &s);
-    wdata = wii_mmio_wgp_data(&wlen);
-    if (r != PPC_XLATE_OK || wlen != 1 || wdata[0] != 0xA5u) {
-        WHBLogPrintf("cpu_xlate: indirect WGP failed r=%d len=%u", r, wlen);
-        return false;
-    }
-
-    ios_ipc_init();
-    const uint32_t blk  = 0x90003000u;   // command block in MEM2
-    const uint32_t path = 0x90003100u;
-    wii_mem_write(path, "/dev/es", 8);
-    wii_write_u32(blk + 0x00, 1);            // IOS_CMD_OPEN
-    wii_write_u32(blk + 0x04, 0xFFFFFFFFu);  // poison result; dispatch overwrites it
-    wii_write_u32(blk + 0x0C, path);         // arg0: path pointer
-    wii_write_u32(blk + 0x10, 0);            // arg1: mode
-
-    static const uint32_t ipc[] = {
-        0x3c60cd00, 0x3c809000, 0x60843000, 0x38a00001, 0x90830000, 0x90a30004, 0x4e800020,
-    };
-    const uint32_t ibase = 0x80007100u;
-    const uint32_t istop = ibase + (uint32_t)sizeof ipc;
-    for (size_t i = 0; i < sizeof ipc / sizeof ipc[0]; ++i)
-        wii_write_u32(ibase + (uint32_t)i * 4, ipc[i]);
-
-    PpcContext ic; memset(&ic, 0, sizeof ic);
-    ic.pc = ibase; ic.lr = istop;
-    r = ppc_xlate_run(&ic, ibase, istop, 64, &s);
-    if (r != PPC_XLATE_OK) {
-        WHBLogPrintf("cpu_xlate: mmio ipc run failed (%d)", r);
-        return false;
-    }
-    int32_t result = (int32_t)wii_read_u32(blk + 0x04);
-    if (result < 0) {
-        WHBLogPrintf("cpu_xlate: mmio ipc dispatch result=%d (want fd>=0)", result);
-        return false;
-    }
-
-    static const uint32_t dynamic_mmio[] = {
-        0x38600000, 0x1CA30014, 0x3D45CD00, 0x394A680C, 0x812A0000, 0x4E800020,
-    };
-    const uint32_t dbase = 0x80007200u;
-    const uint32_t dstop = dbase + (uint32_t)sizeof dynamic_mmio;
-    for (size_t i = 0; i < sizeof dynamic_mmio / sizeof dynamic_mmio[0]; ++i)
-        wii_write_u32(dbase + (uint32_t)i * 4, dynamic_mmio[i]);
-    uint32_t *padding = (uint32_t *)((uint8_t *)wii_mem_fastmem_window() +
-                                     (0xCD00680Cu & WII_FASTMEM_MASK));
-    *padding = 1;
-    PpcContext dc; memset(&dc, 0, sizeof dc);
-    dc.pc = dbase; dc.lr = dstop;
-    r = ppc_xlate_run(&dc, dbase, dstop, 64, &s);
-    *padding = 0;
-    if (r != PPC_XLATE_OK || s.stop != PPC_XSTOP_STOP_PC || dc.gpr[9] != 0) {
-        WHBLogPrintf("cpu_xlate: dynamic mmio routing failed r=%d stop=%d r9=0x%08X",
-                     r, (int)s.stop, dc.gpr[9]);
-        return false;
-    }
-
-    wii_mmio_reset();
-    wii_mmio_write(WII_DSP_MAIL_TO_DSP_HI, 0x8000u, 2);
-    static const uint32_t signed_mmio[] = {
-        0x3C60CC00, 0x60635000, 0xA9230000, 0x4E800020,
-    };
-    const uint32_t sbase = 0x80007300u;
-    const uint32_t sstop = sbase + (uint32_t)sizeof signed_mmio;
-    for (size_t i = 0; i < sizeof signed_mmio / sizeof signed_mmio[0]; ++i)
-        wii_write_u32(sbase + (uint32_t)i * 4, signed_mmio[i]);
-    PpcContext sc; memset(&sc, 0, sizeof sc);
-    sc.pc = sbase; sc.lr = sstop;
-    r = ppc_xlate_run(&sc, sbase, sstop, 64, &s);
-    if (r != PPC_XLATE_OK || s.stop != PPC_XSTOP_STOP_PC || sc.gpr[9] != 0xFFFF8000u) {
-        WHBLogPrintf("cpu_xlate: signed mmio load failed r=%d stop=%d r9=0x%08X",
-                     r, (int)s.stop, sc.gpr[9]);
-        return false;
-    }
-    return true;
+// Run `code` with `handler` installed at `vector` until it falls through to its end.
+static bool run_with_vector(const char *name, uint32_t vector, const uint32_t handler[4],
+                            const uint32_t *code, uint32_t bytes, PpcContext *c) {
+    uint32_t saved[4];
+    PpcXlateSession session;
+    wii_mem_read(saved, vector, sizeof saved);
+    wii_mem_write(vector, handler, sizeof saved);
+    wii_mem_write(TEST_CODE, code, bytes);
+    ppc_xlate_invalidate_cache();
+    const PpcXlateResult r = ppc_xlate_run(c, TEST_CODE + bytes, 1000000, &session);
+    wii_mem_write(vector, saved, sizeof saved);
+    const bool ok = r == PPC_XLATE_OK && session.stop == PPC_XSTOP_STOP_PC && c->gpr[3] != 0;
+    if (!ok)
+        WHBLogPrintf("cpu_xlate: %s r=%d stop=%d pc=%08X r3=%08X msr=%08X", name, r, session.stop,
+                     c->pc, c->gpr[3], c->msr);
+    return ok;
 }
 
-//Self test
-bool ppc_xlate_entry_selftest(void) {
+static bool delivery_test(void) {
+    enum { RFI = 0x4C000064u, COUNT = 0x38630001u, TEST_R3 = 0x2C030000u, WAIT = 0x4182FFFCu };
+    PpcContext c;
+    bool ok = true;
+
+    static const uint32_t dec_code[] = {0x7C9603A6u, TEST_R3, WAIT};
+    static const uint32_t dec_handler[4] = {COUNT, RFI};
+    seed_test(&c, TEST_CODE + sizeof dec_code);
+    c.msr |= PPC_MSR_EE;
+    c.gpr[3] = 0;
+    c.gpr[4] = 100;
+    ok &= run_with_vector("decrementer", PPC_DECREMENTER_VECTOR, dec_handler, dec_code,
+                          sizeof dec_code, &c);
+
+    static const uint32_t ipc_code[] = {0x90E80000u, 0x91280004u, TEST_R3, WAIT};
+    static const uint32_t ipc_handler[4] = {0x90A60000u, COUNT, RFI};
+    const uint32_t block = TEST_DATA, path = TEST_DATA + 0x40u;
     wii_mmio_reset();
-    // A counted loop (r3 -> 10) stored to RAM, then a first write-gather-pipe write.
-    static const uint32_t prog[] = {
-        0x38600000, 0x3880000a, 0x7c8903a6, 0x38630001, 0x4200fffc,
-        0x3ca09000, 0x60a55000, 0x90650000, 0x3cc0cc00, 0x60c68000, 0x38e00000, 0x98e60000,
-        0x4e800020,
+    seed_test(&c, TEST_CODE + sizeof ipc_code);
+    wii_mem_write(path, "/dev/nope", 10);
+    wii_write_u32(block, IOS_CMD_OPEN);
+    wii_write_u32(block + 0x0Cu, path);
+    wii_write_u32(block + 0x10u, 0);
+    wii_mmio_write(WII_MMIO_PI_INTMR, WII_MMIO_PI_IPC, 4);
+    c.msr |= PPC_MSR_EE;
+    c.gpr[3] = c.gpr[5] = 0;
+    c.gpr[6] = WII_MMIO_PI_INTMR;
+    c.gpr[7] = block & 0x3FFFFFFFu;
+    c.gpr[8] = WII_MMIO_IPC_PPCMSG;
+    c.gpr[9] = WII_MMIO_IPC_CTRL_X1 | WII_MMIO_IPC_CTRL_IY1;
+    ok &= run_with_vector("ipc reply interrupt", PPC_EXTERNAL_VECTOR, ipc_handler, ipc_code,
+                          sizeof ipc_code, &c);
+    if (wii_read_u32(block + 4u) != (uint32_t)IOS_IPC_ENOENT || c.gpr[3] != 1u) {
+        WHBLogPrintf("cpu_xlate: ipc result=%08X interrupts=%u", wii_read_u32(block + 4u), c.gpr[3]);
+        ok = false;
+    }
+    wii_mmio_reset();
+
+    static const struct { uint32_t word, ea; } kFlushes[] = {
+        {0x7C00186Cu, TEST_DATA},             // dcbst 0,r3
+        {0x7C0518ACu, TEST_DATA + 0x3000u},   // dcbf r5,r3
+        {0x7C027BACu, TEST_DATA + 0x5000u},   // dcbi r2,r15
+        {0x7C0D10ACu, TEST_DATA + 0x8000u},   // dcbf r13,r2
     };
-    const uint32_t base = 0x80004000u;   // a DOL-style entry EA
-    for (size_t i = 0; i < sizeof prog / sizeof prog[0]; ++i)
-        wii_write_u32(base + (uint32_t)i * 4, prog[i]);
-    wii_write_u32(0x90005000u, 0);
-
-    PpcContext c; memset(&c, 0, sizeof c);
-    c.pc = base; c.lr = base + (uint32_t)sizeof prog;
-    PpcXlateSession s;
-    PpcXlateResult r = ppc_xlate_run(&c, base, PPC_XLATE_RUN_TO_GX, 256, &s);
-    if (r != PPC_XLATE_OK) {
-        WHBLogPrintf("cpu_xlate: entry run failed (%d)", r);
-        return false;
-    }
-    if (s.stop != PPC_XSTOP_GX_WRITE) {
-        if (s.stop == PPC_XSTOP_FAULT)
-            WHBLogPrintf("cpu_xlate: entry faulted @0x%08X class=%u", s.last_pc, s.last_class);
-        else
-            WHBLogPrintf("cpu_xlate: entry stopped=%d without a GX write", (int)s.stop);
-        return false;
-    }
-    WHBLogPrintf("cpu_xlate: entry=0x%08X ran %u blocks, first GX write @0x%08X",
-                 base, s.blocks_run, s.first_gx_write_ea);
-    if (c.gpr[3] != 10 || wii_read_u32(0x90005000u) != 10) {
-        WHBLogPrintf("cpu_xlate: entry r3=%u mem=%u (want 10) MISMATCH",
-                     c.gpr[3], wii_read_u32(0x90005000u));
-        return false;
+    for (uint32_t i = 0; i < sizeof kFlushes / sizeof kFlushes[0]; ++i) {
+        PpcXlateSession flush_session;
+        const uint32_t code[] = {kFlushes[i].word};
+        const uint32_t ea = kFlushes[i].ea;
+        wii_mem_write(TEST_CODE, code, sizeof code);
+        seed_test(&c, TEST_CODE + sizeof code);
+        c.gpr[3] = i == 1u ? ea - 0x40u : ea;
+        c.gpr[5] = 0x40u;
+        c.gpr[2] = i == 2u ? ea - 0x80u : 0x100u;
+        c.gpr[15] = 0x80u;
+        c.gpr[13] = ea - 0x100u;
+        wii_dirty_tick();
+        const uint32_t since = wii_dirty_now();
+        const bool clean = !wii_dirty_since(ea, 1u, since);
+        ppc_xlate_invalidate_cache();
+        const PpcXlateResult r = ppc_xlate_run(&c, TEST_CODE + sizeof code, 1000, &flush_session);
+        if (!clean || r != PPC_XLATE_OK || !wii_dirty_since(ea, 1u, since) ||
+            wii_dirty_since(ea + 0x1000u, 1u, since)) {
+            WHBLogPrintf("cpu_xlate: flush %u of 0x%08X was not recorded r=%d", i, ea, r);
+            ok = false;
+        }
     }
 
-    const uint32_t cache_pc = 0x80007400u;
-    const uint32_t cache_stop = cache_pc + 8u;
-    wii_write_u32(cache_pc, 0x38630001u);      // addi r3,r3,1
-    wii_write_u32(cache_pc + 4u, 0x48000004u); // b cache_stop
+    static const uint32_t call_code[] = {0x38600000u, 0x38A00003u, 0x7CA903A6u, 0x44000002u,
+                                         0x4200FFFCu, 0x7CC802A6u};
+    static const uint32_t call_handler[4] = {COUNT, RFI};
+    seed_test(&c, TEST_CODE + sizeof call_code);
+    c.msr |= PPC_MSR_EE;
+    ok &= run_with_vector("system call", PPC_SYSCALL_VECTOR, call_handler, call_code,
+                          sizeof call_code, &c);
+    if (c.gpr[3] != 3u || c.gpr[6] != TEST_CODE + sizeof call_code || !(c.msr & PPC_MSR_EE)) {
+        WHBLogPrintf("cpu_xlate: system calls=%u lr=%08X msr=%08X", c.gpr[3], c.gpr[6], c.msr);
+        ok = false;
+    }
+
+    static const uint32_t retired_code[] = {0x3CC0CC01u, 0x38E00028u, 0x48000019u, 0x98A68000u,
+                                            0x38E7FFFFu, 0x2C070000u, 0x4082FFF0u, 0x48000008u,
+                                            0x4E800020u};
+    const uint32_t fresh = TEST_CODE + 0x800u;    // earlier tests marked sites at TEST_CODE
+    const uint32_t retired_end = fresh + sizeof retired_code;
+    wii_mem_write(fresh, retired_code, sizeof retired_code);
     ppc_xlate_invalidate_cache();
-    memset(&c, 0, sizeof c);
-    c.pc = cache_pc;
-    r = ppc_xlate_run(&c, cache_pc, cache_stop, 16, &s);
-    wii_write_u32(cache_pc, 0);
-    wii_write_u32(cache_pc + 4u, 0);
-    s_code_mutation_logs = 2u;
-    c.pc = cache_pc;
-    r = r == PPC_XLATE_OK ? ppc_xlate_run(&c, cache_pc, cache_stop, 16, &s) : r;
-    if (r != PPC_XLATE_OK || s.stop != PPC_XSTOP_STOP_PC || c.gpr[3] != 2 ||
-        s.cache_hits == 0) {
-        WHBLogPrintf("cpu_xlate: instruction cache retention failed r=%d stop=%d r3=%u hits=%u",
-                     r, (int)s.stop, c.gpr[3], s.cache_hits);
-        return false;
+    wii_mmio_reset();
+    seed_test(&c, retired_end);
+    c.pc = fresh;
+    PpcXlateSession retired_session;
+    const PpcXlateResult retired_result = ppc_xlate_run(&c, retired_end, 1000, &retired_session);
+    uint32_t stored = 0;
+    wii_mmio_wgp_data(&stored);
+    if (retired_result != PPC_XLATE_OK || stored != 40u || c.gpr[7] != 0 ||
+        retired_session.dispatches > 20u) {
+        WHBLogPrintf("cpu_xlate: retired store r=%d bytes=%u left=%u dispatches=%u", retired_result,
+                     stored, c.gpr[7], (unsigned)retired_session.dispatches);
+        ok = false;
     }
 
-    const uint32_t icbi_pc = cache_pc + 0x20u;
-    const uint32_t icbi_stop = icbi_pc + 8u;
-    wii_write_u32(icbi_pc, 0x7C001FACu);       // icbi 0,r3
-    wii_write_u32(icbi_pc + 4u, 0x48000004u);  // b icbi_stop
-    c.gpr[3] = cache_pc;
-    c.pc = icbi_pc;
-    r = ppc_xlate_run(&c, icbi_pc, icbi_stop, 16, &s);
-    c.pc = cache_pc;
-    r = r == PPC_XLATE_OK ? ppc_xlate_run(&c, cache_pc, cache_stop, 16, &s) : r;
-    if (r != PPC_XLATE_OK || s.stop != PPC_XSTOP_FAULT || s.last_pc != cache_pc) {
-        WHBLogPrintf("cpu_xlate: icbi invalidation failed r=%d stop=%d pc=%08X",
-                     r, (int)s.stop, s.last_pc);
-        return false;
-    }
+    static const uint32_t copies_code[] = {0x90A60000u, 0x39080001u, 0x90A60004u, 0x39080001u};
+    const uint32_t copies = TEST_CODE + 0xA00u, copies_end = copies + sizeof copies_code;
+    wii_mem_write(copies, copies_code, sizeof copies_code);
     ppc_xlate_invalidate_cache();
-    return true;
+    for (uint32_t i = 0; i < 6u; ++i) {
+        PpcXlateSession session;
+        seed_test(&c, copies_end);
+        c.pc = copies + (i & 1u) * 8u;
+        c.gpr[6] = (i < 2u ? 0x80000000u : 0xC0000000u) | ((TEST_CODE + 0xB00u) & WII_FASTMEM_MASK);
+        const PpcXlateResult r = ppc_xlate_run(&c, copies_end, 1000, &session);
+        if (r != PPC_XLATE_OK || (i >= 4u && (session.interpreted || session.memory_faults))) {
+            WHBLogPrintf("cpu_xlate: store copies run %u r=%d interpreted=%u faults=%u", i, r,
+                         (unsigned)session.interpreted, (unsigned)session.memory_faults);
+            ok = false;
+        }
+    }
+
+    static const uint32_t pair_code[] = {0x48000021u, 0x90A60000u, 0x39080001u, 0x90A60004u,
+                                         0x38E7FFFFu, 0x2C070000u, 0x4082FFE8u, 0x48000008u,
+                                         0x4E800020u};
+    const uint32_t pair = TEST_CODE + 0xA80u, pair_end = pair + sizeof pair_code;
+    wii_mem_write(pair, pair_code, sizeof pair_code);
+    ppc_xlate_invalidate_cache();
+    seed_test(&c, pair_end);
+    c.pc = pair;
+    c.gpr[6] = 0xC0000000u | ((TEST_CODE + 0xB00u) & WII_FASTMEM_MASK);
+    c.gpr[7] = 40u;
+    PpcXlateSession pair_session;
+    const PpcXlateResult pair_result = ppc_xlate_run(&c, pair_end, 1000, &pair_session);
+    if (pair_result != PPC_XLATE_OK || c.gpr[7] != 0 || pair_session.interpreted > 4u ||
+        pair_session.dispatches > 20u) {
+        WHBLogPrintf("cpu_xlate: store pair r=%d left=%u interpreted=%u dispatches=%u", pair_result,
+                     c.gpr[7], (unsigned)pair_session.interpreted, (unsigned)pair_session.dispatches);
+        ok = false;
+    }
+
+    static const uint32_t rfi_code[] = {0x38E00028u, 0x7CE903A6u, 0x7CA000A6u, 0x7CBB03A6u,
+                                        0x48000005u, 0x7CC802A6u, 0x38C60014u, 0x7CDA03A6u,
+                                        RFI,         0x38E00000u, 0x4200FFE8u};
+    const uint32_t rfi_start = TEST_CODE + 0x900u, rfi_end = rfi_start + sizeof rfi_code;
+    wii_mem_write(rfi_start, rfi_code, sizeof rfi_code);
+    ppc_xlate_invalidate_cache();
+    seed_test(&c, rfi_end);
+    c.pc = rfi_start;
+    PpcXlateSession rfi_session;
+    const PpcXlateResult rfi_result = ppc_xlate_run(&c, rfi_end, 1000, &rfi_session);
+    if (rfi_result != PPC_XLATE_OK || c.pc != rfi_end || c.gpr[7] != 40u || c.ctr != 0 ||
+        c.lr != rfi_start + 0x14u || rfi_session.dispatches > 20u) {
+        WHBLogPrintf("cpu_xlate: rfi r=%d pc=%08X r7=%u ctr=%u lr=%08X dispatches=%u", rfi_result,
+                     c.pc, c.gpr[7], c.ctr, c.lr, (unsigned)rfi_session.dispatches);
+        ok = false;
+    }
+
+    static const uint32_t bad_code[] = {0x00000000u, 0x60000000u};
+    static const uint32_t bad_handler[4] = {0x7C7A02A6u, 0x38830004u, 0x7C9A03A6u, RFI};
+    seed_test(&c, TEST_CODE + sizeof bad_code);
+    ok &= run_with_vector("program exception", PPC_PROGRAM_VECTOR, bad_handler, bad_code,
+                          sizeof bad_code, &c);
+    ok &= c.gpr[3] == TEST_CODE;
+    return ok;
+}
+
+bool ppc_xlate_selftest(void) {
+    bool ok = compare_test("alu", kTestAlu, sizeof kTestAlu);
+    ok &= compare_test("mem", kTestMem, sizeof kTestMem);
+    ok &= compare_test("flow", kTestFlow, sizeof kTestFlow);
+    ok &= compare_test("fp", kTestFp, sizeof kTestFp);
+    ok &= compare_test("hw", kTestHw, sizeof kTestHw);
+    ok &= compare_test("stack", kTestStack, sizeof kTestStack);
+    ok &= exception_test();
+    ok &= delivery_test();
+    ok &= compare_test("calls", kTestCalls, sizeof kTestCalls);
+    ppc_xlate_invalidate_cache();
+    wii_mmio_reset();
+    return ok;
 }
