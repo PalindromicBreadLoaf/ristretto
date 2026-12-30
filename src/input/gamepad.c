@@ -24,7 +24,7 @@
 typedef enum { HOLD_NUNCHUK, HOLD_UPRIGHT, HOLD_SIDEWAYS, HOLD_COUNT } Hold;
 
 static WiimoteInput s_input = {
-    .nunchuk = true, .accel = {0, 0, 1}, .nunchuk_accel = {0, 0, 1},
+    .battery = 4, .nunchuk = true, .accel = {0, 0, 1}, .nunchuk_accel = {0, 0, 1},
 };
 static bool   s_shaking;
 static OSTime s_shake_start;
@@ -164,7 +164,7 @@ static void update_pointer(const VPADStatus *pad, OSTime now) {
     }
 }
 
-void gamepad_poll(void) {
+bool gamepad_poll(void) {
     VPADStatus pad;
     VPADReadError error;
     static OSTime last_read;
@@ -175,7 +175,7 @@ void gamepad_poll(void) {
             s_input.nunchuk_z = s_input.nunchuk_c = false;
             s_input.stick_x = s_input.stick_y = 0.0f;
         }
-        return;
+        return false;
     }
     last_read = now;
 
@@ -200,6 +200,7 @@ void gamepad_poll(void) {
     read_motion(&pad);
     s_input.accel[0] += swing;
     s_input.accel[2] += swing;
+    return pad.trigger != 0;
 }
 
 static bool announcing_hold(void) {

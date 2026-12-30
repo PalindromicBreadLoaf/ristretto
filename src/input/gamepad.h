@@ -9,7 +9,7 @@
 #include "input/wiimote.h"
 
 // Lie to games and say the GamePad is a real Wii Remote trust
-void gamepad_poll(void);
+bool gamepad_poll(void);
 bool gamepad_selftest(void);
 
 const WiimoteInput *gamepad_wiimote(void);

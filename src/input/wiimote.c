@@ -3,6 +3,7 @@
 
 #include "input/wiimote.h"
 
+#include <math.h>
 #include <string.h>
 
 #include <whb/log.h>
@@ -50,8 +51,6 @@ enum { ERR_NONE = 0, ERR_BUSY = 4, ERR_SPACE = 6, ERR_NACK = 7, ERR_ADDRESS = 8 
 #define POINTER_REACH_Y  227
 #define BAR_OFFSET_Y     104
 
-typedef struct { int x, y; bool visible; } Dot;
-
 static bool s_bar_above = true;
 
 static struct {
@@ -69,6 +68,7 @@ static struct {
     bool     nunchuk;
     bool     detected;
     uint8_t  leds;
+    uint8_t  battery;
     uint16_t buttons;
 
     uint8_t  read_space, read_slave;
@@ -115,6 +115,7 @@ void wiimote_reset(WiimoteSend send) {
     memset(&s, 0, sizeof(s));
     s.send = send;
     s.mode = 0x30;
+    s.battery = 4;
     s.crypto_stale = true;
     init_eeprom();
     init_nunchuk();
@@ -126,6 +127,8 @@ void wiimote_set_sensor_bar(bool above) { s_bar_above = above; }
 bool wiimote_rumble(void) {
     return s.rumble;
 }
+
+uint8_t wiimote_leds(void) { return s.leds; }
 
 bool wiimote_reads_gyro(void) { return motion_plus_active(); }
 
@@ -141,10 +144,13 @@ static void send_ack(uint8_t report, uint8_t error) {
 }
 
 static void send_status(void) {
-    uint8_t r[7] = {IN_STATUS, 0, 0, 0, 0, 0, 0xC0};
+    static const uint8_t charge[5] = {0x01, 0x1C, 0x3C, 0x4C, 0xC0};
+    const uint8_t level = s.battery < 5u ? s.battery : 4u;
+    uint8_t r[7] = {IN_STATUS, 0, 0, 0, 0, 0, charge[level]};
     put_buttons(&r[1]);
     s.detected = motion_plus_detected(s.nunchuk);
-    r[3] = (uint8_t)(s.leds << 4 | s.ir_enabled << 3 | s.speaker_enabled << 2 | s.detected << 1);
+    r[3] = (uint8_t)(s.leds << 4 | s.ir_enabled << 3 | s.speaker_enabled << 2 | s.detected << 1 |
+                     (level == 0));
     s.send(r, sizeof(r));
 }
 
@@ -282,13 +288,13 @@ static int clamp(int v, int lo, int hi) {
 }
 
 static uint16_t accel_raw(float g, int one_g) {
-    return (uint16_t)clamp(ACCEL_ZERO * 4 + (int)(g * (float)((one_g - ACCEL_ZERO) * 4)), 0, 1023);
+    return (uint16_t)clamp(ACCEL_ZERO * 4 + (int)lroundf(g * (float)((one_g - ACCEL_ZERO) * 4)), 0, 1023);
 }
 
 static void update_nunchuk(const WiimoteInput *in) {
     uint8_t *d = s.extension;
-    d[0] = (uint8_t)clamp(STICK_CENTRE + (int)(in->stick_x * STICK_RADIUS), 0, 255);
-    d[1] = (uint8_t)clamp(STICK_CENTRE + (int)(in->stick_y * STICK_RADIUS), 0, 255);
+    d[0] = (uint8_t)clamp(STICK_CENTRE + (int)lroundf(in->stick_x * STICK_RADIUS), 0, 255);
+    d[1] = (uint8_t)clamp(STICK_CENTRE + (int)lroundf(in->stick_y * STICK_RADIUS), 0, 255);
     d[5] = (uint8_t)((in->nunchuk_z ? 0u : 1u) | (in->nunchuk_c ? 0u : 2u));
     for (uint32_t i = 0; i < 3; ++i) {
         const uint16_t a = accel_raw(in->nunchuk_accel[i], NUNCHUK_ONE_G);
@@ -297,49 +303,60 @@ static void update_nunchuk(const WiimoteInput *in) {
     }
 }
 
-static void put_extended(uint8_t *p, const Dot *dot) {
+static void put_extended(uint8_t *p, const WiimoteDot *dot) {
     p[0] = (uint8_t)dot->x;
     p[1] = (uint8_t)dot->y;
-    p[2] = (uint8_t)((dot->y >> 8) << 6 | (dot->x >> 8) << 4 | DOT_SIZE);
+    p[2] = (uint8_t)((dot->y >> 8) << 6 | (dot->x >> 8) << 4 | dot->size);
+}
+
+static void aim_dots(const WiimoteInput *in, WiimoteDot dots[WIIMOTE_DOTS]) {
+    if (!in->pointer_visible) return;
+    const int cx = CAMERA_WIDTH / 2 - (int)(in->pointer_x * POINTER_REACH_X);
+    const int cy = CAMERA_HEIGHT / 2 + (int)(in->pointer_y * POINTER_REACH_Y) +
+                   (s_bar_above ? BAR_OFFSET_Y : -BAR_OFFSET_Y);
+    dots[0] = (WiimoteDot){(int16_t)(cx + DOT_HALF_SPACING), (int16_t)cy, DOT_SIZE};
+    dots[1] = (WiimoteDot){(int16_t)(cx - DOT_HALF_SPACING), (int16_t)cy, DOT_SIZE};
 }
 
 static void update_camera(const WiimoteInput *in) {
     uint8_t *out = &s.camera[CAMERA_DATA];
     memset(out, 0xFF, CAMERA_DATA_LEN);
-    if (s.camera[CAMERA_ENABLE] != 0x08 || !in->pointer_visible) return;
+    if (s.camera[CAMERA_ENABLE] != 0x08) return;
 
-    const int cx = CAMERA_WIDTH / 2 - (int)(in->pointer_x * POINTER_REACH_X);
-    const int cy = CAMERA_HEIGHT / 2 + (int)(in->pointer_y * POINTER_REACH_Y) +
-                   (s_bar_above ? BAR_OFFSET_Y : -BAR_OFFSET_Y);
-    Dot dots[2] = {{cx + DOT_HALF_SPACING, cy, false}, {cx - DOT_HALF_SPACING, cy, false}};
-    for (uint32_t i = 0; i < 2; ++i)
-        dots[i].visible = dots[i].x >= 0 && dots[i].x < CAMERA_WIDTH &&
-                          dots[i].y >= 0 && dots[i].y < CAMERA_HEIGHT;
+    WiimoteDot dots[WIIMOTE_DOTS] = {0};
+    if (in->camera) memcpy(dots, in->dots, sizeof dots);
+    else aim_dots(in, dots);
+    for (uint32_t i = 0; i < WIIMOTE_DOTS; ++i)
+        if (dots[i].x < 0 || dots[i].x >= CAMERA_WIDTH || dots[i].y < 0 || dots[i].y >= CAMERA_HEIGHT)
+            dots[i].size = 0;
 
     switch (s.camera[CAMERA_MODE]) {
-    case 1: {
-        const int x0 = dots[0].visible ? dots[0].x : 1023, y0 = dots[0].visible ? dots[0].y : 1023;
-        const int x1 = dots[1].visible ? dots[1].x : 1023, y1 = dots[1].visible ? dots[1].y : 1023;
-        out[0] = (uint8_t)x0;
-        out[1] = (uint8_t)y0;
-        out[2] = (uint8_t)((y0 >> 8) << 6 | (x0 >> 8) << 4 | (y1 >> 8) << 2 | x1 >> 8);
-        out[3] = (uint8_t)x1;
-        out[4] = (uint8_t)y1;
+    case 1:
+        for (uint32_t i = 0; i < WIIMOTE_DOTS; i += 2) {
+            const WiimoteDot *a = &dots[i], *b = &dots[i + 1];
+            const int x0 = a->size ? a->x : 1023, y0 = a->size ? a->y : 1023;
+            const int x1 = b->size ? b->x : 1023, y1 = b->size ? b->y : 1023;
+            uint8_t *p = &out[i / 2 * 5];
+            p[0] = (uint8_t)x0;
+            p[1] = (uint8_t)y0;
+            p[2] = (uint8_t)((y0 >> 8) << 6 | (x0 >> 8) << 4 | (y1 >> 8) << 2 | x1 >> 8);
+            p[3] = (uint8_t)x1;
+            p[4] = (uint8_t)y1;
+        }
         break;
-    }
     case 3:
-        for (uint32_t i = 0; i < 2; ++i)
-            if (dots[i].visible) put_extended(&out[i * 3], &dots[i]);
+        for (uint32_t i = 0; i < WIIMOTE_DOTS; ++i)
+            if (dots[i].size) put_extended(&out[i * 3], &dots[i]);
         break;
     case 5:
-        for (uint32_t i = 0; i < 2; ++i) {
-            if (!dots[i].visible) continue;
+        for (uint32_t i = 0; i < WIIMOTE_DOTS; ++i) {
+            if (!dots[i].size) continue;
             uint8_t *p = &out[i * 9];
             put_extended(p, &dots[i]);
-            p[3] = (uint8_t)clamp((dots[i].x - DOT_SIZE) / 8, 0, 127);
-            p[4] = (uint8_t)clamp((dots[i].y - DOT_SIZE) / 8, 0, 95);
-            p[5] = (uint8_t)clamp((dots[i].x + DOT_SIZE) / 8, 0, 127);
-            p[6] = (uint8_t)clamp((dots[i].y + DOT_SIZE) / 8, 0, 95);
+            p[3] = (uint8_t)clamp((dots[i].x - dots[i].size) / 8, 0, 127);
+            p[4] = (uint8_t)clamp((dots[i].y - dots[i].size) / 8, 0, 95);
+            p[5] = (uint8_t)clamp((dots[i].x + dots[i].size) / 8, 0, 127);
+            p[6] = (uint8_t)clamp((dots[i].y + dots[i].size) / 8, 0, 95);
             p[7] = 0;
             p[8] = 0x20;
         }
@@ -417,6 +434,7 @@ static void send_data_report(const WiimoteInput *in) {
 
 void wiimote_update(const WiimoteInput *input) {
     s.buttons = input->buttons;
+    s.battery = input->battery;
     s.nunchuk = input->nunchuk;
     update_nunchuk(input);
     motion_plus_tick(s.nunchuk ? s.extension : NULL);
@@ -479,6 +497,19 @@ bool wiimote_selftest(void) {
     ok &= st_expect(st_report[16] == STICK_CENTRE + STICK_RADIUS && !(st_report[21] & 1) &&
                     (st_report[21] & 2), "nunchuk data");
     ok &= st_expect(st_count == 6, "report count");
+
+    in.camera = true;
+    in.dots[0] = (WiimoteDot){300, 67, 2};
+    in.dots[3] = (WiimoteDot){1000, 700, 3};
+    wiimote_update(&in);
+    ok &= st_expect(st_report[6] == (300 & 0xFF) && st_report[7] == 67 && st_report[8] == 0x1F &&
+                    st_report[9] == 0xFF && st_report[14] == (1000 & 0xFF) && st_report[15] == (700 & 0xFF),
+                    "real camera dots");
+    static const uint8_t ask_status[] = {OUT_STATUS, 0x00};
+    in.battery = 2;
+    wiimote_update(&in);
+    wiimote_output_report(ask_status, sizeof(ask_status));
+    ok &= st_expect(st_report[0] == IN_STATUS && st_report[6] == 0x3C && !(st_report[3] & 1), "battery");
 
     static const uint8_t crypt[22] = {OUT_WRITE, 0x04, 0xA4, 0x00, 0xF0, 0x01, EXT_ENCRYPTED};
     wiimote_output_report(crypt, sizeof(crypt));

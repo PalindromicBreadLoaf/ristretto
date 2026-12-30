@@ -33,7 +33,9 @@
 #include "gpu/shader_gen.h"
 #include "gpu/tev_shader_gen.h"
 #include "gpu/xfb_present.h"
+#include "input/controller.h"
 #include "input/gamepad.h"
+#include "input/wii_remote.h"
 #include "input/wiimote.h"
 #include "ios/es_formats.h"
 #include "ios/ios_ipc.h"
@@ -268,6 +270,8 @@ void selftest_run(void) {
     WHBLogPrintf("netkd selftest: %s", netkd_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("wiimote selftest: %s", wiimote_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("gamepad selftest: %s", gamepad_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("wii remote selftest: %s", wii_remote_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("controller selftest: %s", controller_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("es_formats selftest: %s", es_formats_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("disc selftest: %s", disc_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("picture selftest: %s", picture_selftest() ? "PASS" : "FAIL");

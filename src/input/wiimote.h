@@ -16,13 +16,23 @@ enum {
     WIIMOTE_MINUS = 0x0010, WIIMOTE_HOME  = 0x0080,
 };
 
+#define WIIMOTE_DOTS 4u
+
+typedef struct {
+    int16_t x, y;
+    uint8_t size;
+} WiimoteDot;
+
 typedef struct {
     uint16_t buttons;
+    uint8_t  battery;                 // 0 to 4
     bool     nunchuk;
     bool     nunchuk_c, nunchuk_z;
     float    stick_x, stick_y;        // -1..1, right up positive
     bool     pointer_visible;
     float    pointer_x, pointer_y;    // -1..1 across the screen, right down positive
+    bool     camera;
+    WiimoteDot dots[WIIMOTE_DOTS];
     float    accel[3];
     float    nunchuk_accel[3];
     float    gyro[3];
@@ -39,6 +49,7 @@ void wiimote_update(const WiimoteInput *input);
 void wiimote_set_sensor_bar(bool above);
 
 bool wiimote_rumble(void);
+uint8_t wiimote_leds(void);
 
 bool wiimote_reads_gyro(void);
 

@@ -8,7 +8,7 @@
 #include <whb/log.h>
 
 #include "cpu/guest_clock.h"
-#include "input/gamepad.h"
+#include "input/controller.h"
 #include "input/wiimote.h"
 #include "ios/bt_link.h"
 #include "mem/wii_memory.h"
@@ -459,7 +459,7 @@ static void bt_update_remote(void) {
     if (now < s_bt.next_report || !bt_link_hid_ready()) return;
     s_bt.next_report = now + REPORT_CYCLES;
     if (s_bt.acl_count > BT_ACL_MAX / 4u) return;
-    wiimote_update(gamepad_wiimote());
+    wiimote_update(controller_wiimote());
 }
 
 void bluetooth_update(void) {

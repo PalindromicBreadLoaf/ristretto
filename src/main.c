@@ -33,8 +33,8 @@
 #include "gpu/gx_peek.h"
 #include "gpu/gx_thread.h"
 #include "gpu/presenter.h"
-#include "input/gamepad.h"
-#include "input/wiimote.h"
+#include "input/controller.h"
+#include "input/wii_remote.h"
 #include "ios/ios_ipc.h"
 #include "ios/mocha.h"
 #include "mem/wii_memory.h"
@@ -484,10 +484,12 @@ static bool processRunning(void) {
     case PROCUI_STATUS_RELEASE_FOREGROUND:
         if (!gx_thread_hold(true)) WHBLogPrint("gx_thread: still busy as the foreground goes");
         audio_out_silence();
+        controller_silence();
         ProcUIDrawDoneRelease();
         return true;
     case PROCUI_STATUS_EXITING:
         if (!gx_thread_hold(true)) WHBLogPrint("gx_thread: still busy at exit");
+        controller_silence();
         WHBProcStopRunning();
         ProcUIShutdown();
         return false;
@@ -531,6 +533,7 @@ int main(int argc, char **argv) {
     wii_mem_log_layout();
     wii_audio_reset();
     loadCommonKeys();
+    wii_remote_init();
     gx_thread_follow_procui();
     const LauncherResult choice = launcher_run(WHBGetSdCardMountPath(), processRunning, g_disc_path,
                                                sizeof(g_disc_path));
@@ -562,8 +565,7 @@ int main(int argc, char **argv) {
         static OSTime next_poll;
         if (now >= next_poll) {
             next_poll = now + (OSTime)OSMillisecondsToTicks(GAMEPAD_POLL_MS);
-            gamepad_poll();
-            gamepad_set_rumble(wiimote_rumble());
+            controller_poll();
         }
         const OSTime slice_deadline = now + (OSTime)OSMillisecondsToTicks(GUEST_FRAME_HOST_MS);
         bool caught_up = false;
@@ -574,6 +576,7 @@ int main(int argc, char **argv) {
         if (!g_guest_run.active) {
             g_guest_xfb = LAUNCHER_XFB_EA;
             audio_out_silence();
+            controller_silence();
             launcher_failure("The game has stopped", "See ristretto-debug.log for info.");
         }
 
@@ -600,6 +603,7 @@ int main(int argc, char **argv) {
     }
     ios_ipc_shutdown();
     wii_audio_shutdown();
+    wii_remote_shutdown();
     ppc_xlate_shutdown();
     wii_mem_shutdown();
     stopLog();
