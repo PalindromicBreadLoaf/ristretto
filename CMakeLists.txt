@@ -56,9 +56,11 @@ add_executable(ristretto
     src/gpu/shader_gen.c
     src/gpu/tev_shader_gen.c
     src/gpu/xfb_present.c
+    src/input/controller.c
     src/input/ext_crypto.c
     src/input/gamepad.c
     src/input/motion_plus.c
+    src/input/wii_remote.c
     src/input/wiimote.c
     src/ios/bluetooth.c
     src/ios/netkd.c
@@ -127,4 +129,5 @@ wut_create_wuhb(ristretto
     NAME      "Ristretto"
     SHORTNAME "Ristretto"
     AUTHOR    "PalindromicBreadLoaf"
+    ICON      assets/icon.png
 )
