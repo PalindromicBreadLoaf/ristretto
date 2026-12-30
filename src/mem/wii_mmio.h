@@ -67,6 +67,8 @@ uint32_t wii_mmio_read(uint32_t ea, uint32_t size);
 
 void wii_mmio_wgp_write(const uint8_t *bytes, uint32_t len);
 
+extern uint32_t g_wii_pi_mask;
+
 bool wii_mmio_irq_pending(void);
 uint32_t wii_mmio_irq_cause(void);
 

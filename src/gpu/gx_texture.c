@@ -80,36 +80,34 @@ static inline void decode_paletted(uint8_t *px, uint16_t idx, const uint8_t *tlu
     }
 }
 
-typedef struct { uint8_t r, g, b, a; } RGBA;
-
 // 3/8 blend
-static inline uint8_t dxt_blend(uint8_t v1, uint8_t v2) {
-    return (uint8_t)((v1 * 3 + v2 * 5) >> 3);
+static inline uint32_t dxt_blend(uint32_t v1, uint32_t v2) {
+    return (v1 * 3 + v2 * 5) >> 3;
 }
 
-static void decode_dxt_block(uint8_t *dst, int width, int x0, int y0, const uint8_t *b) {
-    uint16_t c1 = rd_be16(b), c2 = rd_be16(b + 2);
-    uint8_t r1 = conv5to8((c1 >> 11) & 0x1F), g1 = conv6to8((c1 >> 5) & 0x3F), b1 = conv5to8(c1 & 0x1F);
-    uint8_t r2 = conv5to8((c2 >> 11) & 0x1F), g2 = conv6to8((c2 >> 5) & 0x3F), b2 = conv5to8(c2 & 0x1F);
-    RGBA colors[4];
-    colors[0] = (RGBA){r1, g1, b1, 255};
-    colors[1] = (RGBA){r2, g2, b2, 255};
+static inline uint32_t pack_rgba(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    return be32(r << 24 | g << 16 | b << 8 | a);
+}
+
+static void decode_dxt_block(uint8_t *dst, int stride, const uint8_t *b) {
+    const uint32_t c1 = rd_be16(b), c2 = rd_be16(b + 2);
+    const uint32_t r1 = conv5to8(c1 >> 11), g1 = conv6to8(c1 >> 5 & 0x3F), b1 = conv5to8(c1 & 0x1F);
+    const uint32_t r2 = conv5to8(c2 >> 11), g2 = conv6to8(c2 >> 5 & 0x3F), b2 = conv5to8(c2 & 0x1F);
+    uint32_t colors[4] = {pack_rgba(r1, g1, b1, 255), pack_rgba(r2, g2, b2, 255)};
     if (c1 > c2) {
-        colors[2] = (RGBA){dxt_blend(r2, r1), dxt_blend(g2, g1), dxt_blend(b2, b1), 255};
-        colors[3] = (RGBA){dxt_blend(r1, r2), dxt_blend(g1, g2), dxt_blend(b1, b2), 255};
+        colors[2] = pack_rgba(dxt_blend(r2, r1), dxt_blend(g2, g1), dxt_blend(b2, b1), 255);
+        colors[3] = pack_rgba(dxt_blend(r1, r2), dxt_blend(g1, g2), dxt_blend(b1, b2), 255);
     } else {
-        uint8_t ra = (r1 + r2) / 2, ga = (g1 + g2) / 2, ba = (b1 + b2) / 2;
-        colors[2] = (RGBA){ra, ga, ba, 255};
-        // GCN differs from DXT1  in that index 3 is the same average colour.
-        colors[3] = (RGBA){ra, ga, ba, 0};
+        const uint32_t ra = (r1 + r2) / 2, ga = (g1 + g2) / 2, ba = (b1 + b2) / 2;
+        colors[2] = pack_rgba(ra, ga, ba, 255);
+        colors[3] = pack_rgba(ra, ga, ba, 0);
     }
-    for (int y = 0; y < 4; y++) {
-        int val = b[4 + y];
-        for (int x = 0; x < 4; x++) {
-            const RGBA *c = &colors[(val >> 6) & 3];
-            put(dst + ((y0 + y) * width + (x0 + x)) * 4, c->r, c->g, c->b, c->a);
-            val <<= 2;
-        }
+    for (int y = 0; y < 4; ++y, dst += stride) {
+        const uint32_t val = b[4 + y];
+        memcpy(dst, &colors[val >> 6], 4);
+        memcpy(dst + 4, &colors[val >> 4 & 3], 4);
+        memcpy(dst + 8, &colors[val >> 2 & 3], 4);
+        memcpy(dst + 12, &colors[val & 3], 4);
     }
 }
 
@@ -164,6 +162,12 @@ static inline void claim_line(uint8_t *line) {
 #endif
 }
 
+static inline void claim_pixels(uint8_t *dst, int pitch, int x, int y, int rows, int width) {
+    uint8_t *line = dst + ((size_t)y * (size_t)pitch + (size_t)x) * 4;
+    if ((x & 7) || x + 8 > width || (((uintptr_t)line | (uintptr_t)pitch * 4) & 31u)) return;
+    for (int row = 0; row < rows; ++row, line += pitch * 4) claim_line(line);
+}
+
 static inline void decode_rgba8_tile(uint8_t *dst, int stride, const uint8_t *src) {
     for (int row = 0; row < 4; ++row, dst += stride)
         for (int pair = 0; pair < 2; ++pair) {
@@ -182,7 +186,8 @@ static int decode_to(uint8_t *dst, int pitch, const uint8_t *src, int width, int
     switch (fmt) {
     case GX_TF_I4:
         for (int y = 0; y < height; y += 8)
-            for (int x = 0; x < width; x += 8)
+            for (int x = 0; x < width; x += 8) {
+                claim_pixels(dst, pitch, x, y, 8, width);
                 for (int iy = 0; iy < 8; iy++, src += 4)
                     for (int ix = 0; ix < 4; ix++) {
                         uint8_t i1 = conv4to8(src[ix] >> 4), i2 = conv4to8(src[ix] & 0xF);
@@ -190,19 +195,23 @@ static int decode_to(uint8_t *dst, int pitch, const uint8_t *src, int width, int
                         put(row, i1, i1, i1, i1);
                         put(row + 4, i2, i2, i2, i2);
                     }
+            }
         return 1;
     case GX_TF_I8:
         for (int y = 0; y < height; y += 4)
-            for (int x = 0; x < width; x += 8)
+            for (int x = 0; x < width; x += 8) {
+                claim_pixels(dst, pitch, x, y, 4, width);
                 for (int iy = 0; iy < 4; iy++, src += 8)
                     for (int ix = 0; ix < 8; ix++) {
                         uint8_t v = src[ix];
                         put(dst + ((y + iy) * pitch + x + ix) * 4, v, v, v, v);
                     }
+            }
         return 1;
     case GX_TF_IA4:
         for (int y = 0; y < height; y += 4)
-            for (int x = 0, ys = (y / 4) * ws8; x < width; x += 8, ys++)
+            for (int x = 0, ys = (y / 4) * ws8; x < width; x += 8, ys++) {
+                claim_pixels(dst, pitch, x, y, 4, width);
                 for (int iy = 0, xs = 4 * ys; iy < 4; iy++, xs++) {
                     const uint8_t *s = src + 8 * xs;
                     uint8_t *d = dst + ((y + iy) * pitch + x) * 4;
@@ -211,27 +220,34 @@ static int decode_to(uint8_t *dst, int pitch, const uint8_t *src, int width, int
                         put(d + ix * 4, l, l, l, a);
                     }
                 }
+            }
         return 1;
     case GX_TF_IA8:
         for (int y = 0; y < height; y += 4)
-            for (int x = 0; x < width; x += 4)
+            for (int x = 0; x < width; x += 4) {
+                claim_pixels(dst, pitch, x, y, 4, width);
                 for (int iy = 0; iy < 4; iy++, src += 8)
                     for (int ix = 0; ix < 4; ix++)
                         decode_ia8(dst + ((y + iy) * pitch + x + ix) * 4, rd_le16(src + ix * 2));
+            }
         return 1;
     case GX_TF_RGB565:
         for (int y = 0; y < height; y += 4)
-            for (int x = 0; x < width; x += 4)
+            for (int x = 0; x < width; x += 4) {
+                claim_pixels(dst, pitch, x, y, 4, width);
                 for (int iy = 0; iy < 4; iy++, src += 8)
                     for (int ix = 0; ix < 4; ix++)
                         decode_rgb565(dst + ((y + iy) * pitch + x + ix) * 4, rd_be16(src + ix * 2));
+            }
         return 1;
     case GX_TF_RGB5A3:
         for (int y = 0; y < height; y += 4)
-            for (int x = 0; x < width; x += 4)
+            for (int x = 0; x < width; x += 4) {
+                claim_pixels(dst, pitch, x, y, 4, width);
                 for (int iy = 0; iy < 4; iy++, src += 8)
                     for (int ix = 0; ix < 4; ix++)
                         decode_rgb5a3(dst + ((y + iy) * pitch + x + ix) * 4, rd_be16(src + ix * 2));
+            }
         return 1;
     case GX_TF_RGBA8:
         for (int y = 0; y < height; y += 4) {
@@ -251,7 +267,8 @@ static int decode_to(uint8_t *dst, int pitch, const uint8_t *src, int width, int
         return 1;
     case GX_TF_C4:
         for (int y = 0; y < height; y += 8)
-            for (int x = 0, ys = (y / 8) * ws8; x < width; x += 8, ys++)
+            for (int x = 0, ys = (y / 8) * ws8; x < width; x += 8, ys++) {
+                claim_pixels(dst, pitch, x, y, 8, width);
                 for (int iy = 0, xs = 8 * ys; iy < 8; iy++, xs++) {
                     const uint8_t *s = src + 4 * xs;
                     uint8_t *d = dst + ((y + iy) * pitch + x) * 4;
@@ -260,34 +277,41 @@ static int decode_to(uint8_t *dst, int pitch, const uint8_t *src, int width, int
                         decode_paletted(d + (ix * 2 + 1) * 4, s[ix] & 0xF, tlut, tlutfmt);
                     }
                 }
+            }
         return 1;
     case GX_TF_C8:
         for (int y = 0; y < height; y += 4)
-            for (int x = 0, ys = (y / 4) * ws8; x < width; x += 8, ys++)
+            for (int x = 0, ys = (y / 4) * ws8; x < width; x += 8, ys++) {
+                claim_pixels(dst, pitch, x, y, 4, width);
                 for (int iy = 0, xs = 4 * ys; iy < 4; iy++, xs++) {
                     const uint8_t *s = src + 8 * xs;
                     uint8_t *d = dst + ((y + iy) * pitch + x) * 4;
                     for (int ix = 0; ix < 8; ix++)
                         decode_paletted(d + ix * 4, s[ix], tlut, tlutfmt);
                 }
+            }
         return 1;
     case GX_TF_C14X2:
         for (int y = 0; y < height; y += 4)
-            for (int x = 0, ys = (y / 4) * ws4; x < width; x += 4, ys++)
+            for (int x = 0, ys = (y / 4) * ws4; x < width; x += 4, ys++) {
+                claim_pixels(dst, pitch, x, y, 4, width);
                 for (int iy = 0, xs = 4 * ys; iy < 4; iy++, xs++) {
                     const uint8_t *s = src + 8 * xs;
                     uint8_t *d = dst + ((y + iy) * pitch + x) * 4;
                     for (int ix = 0; ix < 4; ix++)
                         decode_paletted(d + ix * 4, rd_be16(s + ix * 2) & 0x3FFF, tlut, tlutfmt);
                 }
+            }
         return 1;
     case GX_TF_CMPR:
         for (int y = 0; y < height; y += 8)
             for (int x = 0; x < width; x += 8) {
-                decode_dxt_block(dst, pitch, x,     y,     src);
-                decode_dxt_block(dst, pitch, x + 4, y,     src + 8);
-                decode_dxt_block(dst, pitch, x,     y + 4, src + 16);
-                decode_dxt_block(dst, pitch, x + 4, y + 4, src + 24);
+                uint8_t *tile = dst + (y * pitch + x) * 4;
+                claim_pixels(dst, pitch, x, y, 8, width);
+                decode_dxt_block(tile, pitch * 4, src);
+                decode_dxt_block(tile + 16, pitch * 4, src + 8);
+                decode_dxt_block(tile + pitch * 16, pitch * 4, src + 16);
+                decode_dxt_block(tile + pitch * 16 + 16, pitch * 4, src + 24);
                 src += 32;
             }
         return 1;

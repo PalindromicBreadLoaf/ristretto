@@ -3,11 +3,12 @@
 
 #include "disc/disc_async.h"
 
-#include <coreinit/codegen.h>
 #include <coreinit/semaphore.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 
+#define CORE       0u
+#define PRIORITY   16
 #define QUEUE_CAP  16u
 #define STACK_SIZE (32u * 1024u)
 
@@ -55,10 +56,10 @@ bool disc_async_start(Disc *d) {
     s_async.stop = false;
     s_async.submitted = s_async.finished = s_async.taken = 0;
     OSInitSemaphore(&s_async.work, 0);
-    const uint32_t others = 7u & ~(1u << OSGetCodegenCore());
-    if (!OSCreateThread(&s_thread, worker, 0, NULL, s_stack + sizeof s_stack, sizeof s_stack, 16,
-                        (OSThreadAttributes)others))
+    if (!OSCreateThread(&s_thread, worker, 0, NULL, s_stack + sizeof s_stack, sizeof s_stack, PRIORITY,
+                        (OSThreadAttributes)(1u << CORE)))
         return false;
+    OSSetThreadName(&s_thread, "disc");
     s_async.running = true;
     OSResumeThread(&s_thread);
     return true;

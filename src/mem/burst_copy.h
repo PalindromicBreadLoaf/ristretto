@@ -9,7 +9,12 @@
 // Copy a command stream into cached memory that is written front to back over far more than the
 // cache keeps.
 static inline void burst_copy(uint8_t *dst, const uint8_t *src, uint32_t len) {
-    if (((uintptr_t)dst & 31u) == 0) {
+    const uint32_t head = (uint32_t)-(uintptr_t)dst & 31u;
+    if (len >= head + 32u) {
+        if (head) memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        len -= head;
         for (; len >= 32u; dst += 32, src += 32, len -= 32u) {
             uint32_t w[8];
             __asm__ volatile("dcbz 0,%0" ::"r"(dst) : "memory");

@@ -43,7 +43,7 @@ static uint32_t s_ipc_arm_msg;
 static uint32_t s_ipc_status;
 static uint32_t s_ipc_interrupt_enable;
 static WiiIpcStats s_ipc_stats;
-static uint32_t s_pi_int_mask;
+uint32_t g_wii_pi_mask;
 
 static uint32_t pi_int_cause(void) {
     uint32_t cause = 0;
@@ -118,7 +118,7 @@ void wii_mmio_reset(void) {
     memset(&s_ipc_stats, 0, sizeof s_ipc_stats);
     s_reply_head = 0;
     s_reply_count = 0;
-    s_pi_int_mask = 0;
+    g_wii_pi_mask = 0;
     wii_audio_reset();
     wii_cp_reset();
     wii_exi_reset();
@@ -179,7 +179,7 @@ void wii_mmio_write(uint32_t ea, uint64_t value, uint32_t size) {
     }
     switch (ea) {
     case WII_MMIO_PI_INTMR:
-        s_pi_int_mask = (uint32_t)value;
+        g_wii_pi_mask = (uint32_t)value;
         return;
     case WII_MMIO_IPC_PPCMSG:
         s_ipc_msg = (uint32_t)value;
@@ -232,7 +232,7 @@ uint32_t wii_mmio_read(uint32_t ea, uint32_t size) {
     if (ea == WII_MMIO_PI_INTSR)
         return pi_int_cause();
     if (ea == WII_MMIO_PI_INTMR)
-        return s_pi_int_mask;
+        return g_wii_pi_mask;
     if (ea == WII_MMIO_IPC_PPCMSG)
         return s_ipc_msg;
     if (ea == WII_MMIO_IPC_PPCCTRL)
@@ -247,7 +247,7 @@ uint32_t wii_mmio_irq_cause(void) {
 }
 
 bool wii_mmio_irq_pending(void) {
-    return (wii_mmio_irq_cause() & s_pi_int_mask) != 0;
+    return (wii_mmio_irq_cause() & g_wii_pi_mask) != 0;
 }
 
 const uint8_t *wii_mmio_wgp_data(uint32_t *len) {

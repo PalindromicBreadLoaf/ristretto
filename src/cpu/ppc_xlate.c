@@ -3,6 +3,8 @@
 
 #include "cpu/ppc_xlate.h"
 
+#include "audio/dsp_hle.h"
+#include "audio/wii_audio.h"
 #include "cpu/guest_clock.h"
 #include "cpu/ppc_decode.h"
 #include "ios/ios_ipc.h"
@@ -69,6 +71,7 @@ typedef struct {
     uint32_t small_base[2];  // host addresses equivalent to r2 and r13
     uint32_t reason;
     uint32_t wgp_ptr;
+    uint32_t mail_ptr;
     uint32_t dirty_page;    // address of g_wii_dirty.page
     uint32_t irq_hint;      // an interrupt is waiting for the guest to set MSR[EE]
     uint32_t timebase_end;
@@ -108,6 +111,7 @@ static uint32_t op_ori(uint32_t a, uint32_t s, uint32_t i)  { return enc_d(24, s
 static uint32_t op_oris(uint32_t a, uint32_t s, uint32_t i) { return enc_d(25, s, a, (int32_t)i); }
 static uint32_t op_lwz(uint32_t d, uint32_t a, int32_t o)   { return enc_d(32, d, a, o); }
 static uint32_t op_stw(uint32_t s, uint32_t a, int32_t o)   { return enc_d(36, s, a, o); }
+static uint32_t op_sth(uint32_t s, uint32_t a, int32_t o)   { return enc_d(44, s, a, o); }
 static uint32_t op_lfd(uint32_t d, uint32_t a, int32_t o)   { return enc_d(50, d, a, o); }
 static uint32_t op_stfd(uint32_t s, uint32_t a, int32_t o)  { return enc_d(54, s, a, o); }
 static uint32_t op_add(uint32_t d, uint32_t a, uint32_t b)  { return enc_x(31, d, a, b, 266); }
@@ -894,16 +898,66 @@ static void emit_wgp_append(uint32_t w, const MemOp *m, uint32_t data) {
     emit(op_stw(p, R_CTX, OFF(wgp_ptr)));
 }
 
-static void emit_hardware_mem(uint32_t pc, uint32_t w, const MemOp *m) {
-    const uint32_t gqr = m->indexed ? (w >> 7) & 7u : (w >> 12) & 7u;
-    if (!m->store || (m->quantized && gqr != 0)) {
-        emit_interp(pc);
-        return;
+static uint32_t emit_host_base(uint32_t address, int32_t *disp) {
+    const uint32_t t = scratch();
+    *disp = (int16_t)address;
+    emit(op_lis(t, (address - (uint32_t)*disp) >> 16));
+    return t;
+}
+
+static bool emit_plain_register(uint32_t w, const MemOp *m) {
+    uint32_t ea;
+    int32_t disp;
+    if (m->fp || m->update || m->x_op || !predict_ea(w, m, true, &ea))
+        return false;
+    const bool hi = ea == WII_DSP_MAIL_TO_DSP_HI && m->size == 2;
+    const bool lo = ea == WII_DSP_MAIL_TO_DSP_LO && m->size == 2;
+    const uint32_t mailbox = (uint32_t)(uintptr_t)&g_wii_dsp_mailbox;
+    if (!m->store) {
+        const bool mask = ea == WII_MMIO_PI_INTMR && m->size == 4;
+        if (!hi && !lo && !mask)
+            return false;
+        const uint32_t address = mask ? (uint32_t)(uintptr_t)&g_wii_pi_mask : mailbox + (lo ? 2u : 0u);
+        const uint32_t t = emit_host_base(address, &disp);
+        const uint32_t dst = write_target(F_D(w));
+        emit(enc_mem(w, m, dst, t, disp));
+        write_gpr(F_D(w), dst);
+        return true;
     }
+    if (!hi && !lo)
+        return false;
+    const uint32_t src = read_gpr(F_D(w)), t = emit_host_base(mailbox, &disp);
+    if (hi) {
+        emit(op_sth(src, t, disp));
+        return true;
+    }
+    const uint32_t high = scratch(), p = scratch();
+    emit(enc_d(40, high, t, disp));                  // lhz
+    emit(op_lwz(p, R_CTX, OFF(mail_ptr)));
+    emit(op_sth(src, t, disp + 2));
+    emit(op_sth(high, p, 0));
+    emit(op_sth(src, p, 2));
+    emit(op_rlwinm(high, high, 0, 17, 31));
+    emit(op_sth(high, t, disp));
+    emit(op_addi(p, p, 4));
+    emit(op_stw(p, R_CTX, OFF(mail_ptr)));
+    return true;
+}
+
+static void emit_hardware_mem(uint32_t pc, uint32_t w, const MemOp *m) {
+    if (emit_plain_register(w, m))
+        return;
+    const uint32_t gqr = m->indexed ? (w >> 7) & 7u : (w >> 12) & 7u;
     uint32_t ea;
     const bool constant = predict_ea(w, m, true, &ea);
-    if (constant && !wii_ea_is_wgp(ea)) {
+    if (!m->store || (m->quantized && gqr != 0) || (constant && !wii_ea_is_wgp(ea))) {
+        uint32_t known = B.known;
+        if (!m->store && !m->fp)
+            known &= ~(1u << F_D(w));
+        if (m->update)
+            known &= ~(1u << F_A(w));
         emit_interp(pc);
+        B.known = known;
         return;
     }
     if (constant) {
@@ -1654,7 +1708,16 @@ static void deliver_interrupts(PpcContext *c, bool external) {
 #define SLICE_CYCLES  200000u
 #define HOST_SLICE_MS 20u
 #define WGP_BUFFER    (SLICE_CYCLES * 8u + 0x4000u)
-static uint8_t *s_wgp;
+#define MAIL_BUFFER   (SLICE_CYCLES * 4u + 0x2000u)
+static uint8_t  *s_wgp;
+static uint32_t *s_mails;
+
+static void flush_mails(void) {
+    const uint32_t start = (uint32_t)(uintptr_t)s_mails, count = (s_jit.mail_ptr - start) / 4u;
+    s_jit.mail_ptr = start;
+    if (count)
+        wii_audio_send_mails(s_mails, count);
+}
 
 static void flush_wgp(void) {
     const uint32_t start = (uint32_t)(uintptr_t)s_wgp;
@@ -1763,6 +1826,7 @@ static void session_run(void) {
         s_session.cycles += spent;
         guest_clock_advance(spent);
         flush_wgp();
+        flush_mails();
 
         const uint32_t generation = s_generation;
         switch (s_jit.reason) {
@@ -1870,9 +1934,12 @@ static bool start_runner(void) {
 PpcXlateResult ppc_xlate_run(PpcContext *ctx, uint32_t stop_pc, uint64_t max_cycles,
                              PpcXlateSession *out) {
     if (!s_wgp) {
-        s_wgp = memalign(32, WGP_BUFFER);
-        if (!s_wgp)
+        s_mails = malloc(MAIL_BUFFER);
+        s_wgp = s_mails ? memalign(32, WGP_BUFFER) : NULL;
+        if (!s_wgp) {
+            free(s_mails);
             return PPC_XLATE_ERROR;
+        }
     }
     if (!start_runner())
         return PPC_XLATE_ERROR;
@@ -1881,6 +1948,7 @@ PpcXlateResult ppc_xlate_run(PpcContext *ctx, uint32_t stop_pc, uint64_t max_cyc
     memset(&s_session, 0, sizeof s_session);
     s_jit.c = *ctx;
     s_jit.wgp_ptr = (uint32_t)(uintptr_t)s_wgp;
+    s_jit.mail_ptr = (uint32_t)(uintptr_t)s_mails;
     s_jit.dirty_page = (uint32_t)(uintptr_t)g_wii_dirty.page;
     s_stop_pc = stop_pc;
     s_max_cycles = max_cycles;
@@ -2276,6 +2344,30 @@ static bool delivery_test(void) {
                      c.pc, c.gpr[7], c.ctr, c.lr, (unsigned)rfi_session.dispatches);
         ok = false;
     }
+
+    static const uint32_t mail_code[] = {0x38E0000Au, 0x7CE903A6u, 0x3D609000u, 0x616B1FFCu,
+                                         0x3C80CC00u, 0x846B0004u, 0x5460843Eu, 0xB0045000u, 0xA1045000u,
+                                         0xB0645002u, 0xA1245000u, 0xA1445002u, 0x81843004u, 0x4200FFDCu};
+    static const uint32_t mails[10] = {0x80F3A001u, TEST_DATA & 0x3FFFFFFFu, 0x80F3C002u, 0, 0x80F3A002u, 0x40u,
+                                       0x80F3B002u, 0, 0x80F3D001u, 0x89ABCDEFu & 0x8000FFFFu};
+    const uint32_t mail_start = TEST_CODE + 0xC00u, mail_end = mail_start + sizeof mail_code;
+    wii_mem_write(mail_start, mail_code, sizeof mail_code);
+    ppc_xlate_invalidate_cache();
+    seed_test(&c, mail_end);
+    wii_mem_write(TEST_DATA, mails, sizeof mails);
+    wii_mmio_write(WII_MMIO_PI_INTMR, WII_MMIO_PI_IPC, 4);
+    c.pc = mail_start;
+    PpcXlateSession mail_session;
+    const uint32_t rom = dsp_hle_current_ucode();
+    const PpcXlateResult mail_result = ppc_xlate_run(&c, mail_end, 1000, &mail_session);
+    if (mail_result != PPC_XLATE_OK || dsp_hle_current_ucode() == rom || c.gpr[8] != 0x8000u ||
+        c.gpr[9] != 0 || c.gpr[10] != 0xCDEFu || c.gpr[12] != WII_MMIO_PI_IPC || mail_session.interpreted) {
+        WHBLogPrintf("cpu_xlate: mails r=%d ucode=%08X r8=%X r9=%X r10=%X r12=%X interpreted=%u", mail_result,
+                     dsp_hle_current_ucode(), c.gpr[8], c.gpr[9], c.gpr[10], c.gpr[12],
+                     (unsigned)mail_session.interpreted);
+        ok = false;
+    }
+    wii_mmio_reset();
 
     static const uint32_t bad_code[] = {0x00000000u, 0x60000000u};
     static const uint32_t bad_handler[4] = {0x7C7A02A6u, 0x38830004u, 0x7C9A03A6u, RFI};
