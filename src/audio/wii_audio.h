@@ -37,6 +37,14 @@ typedef struct {
     int16_t  last_right;
 } WiiAudioStats;
 
+typedef struct {
+    uint16_t to_hi;
+    uint16_t to_lo;
+} WiiDspMailbox;
+extern WiiDspMailbox g_wii_dsp_mailbox;
+
+void wii_audio_send_mails(const uint32_t *mails, uint32_t count);
+
 bool wii_audio_is_mmio(uint32_t ea);
 void wii_audio_reset(void);
 

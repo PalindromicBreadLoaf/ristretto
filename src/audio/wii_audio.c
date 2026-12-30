@@ -42,8 +42,6 @@ typedef struct {
     uint32_t ai_counter;
     uint32_t ai_interrupt_timing;
     uint16_t dsp_control;
-    uint16_t dsp_mail_to_hi;
-    uint16_t dsp_mail_to_lo;
     uint16_t dsp_init_code_cycles;
     uint32_t dma_config_source;
     uint32_t dma_source;
@@ -61,6 +59,7 @@ typedef struct {
 } WiiAudioState;
 
 static WiiAudioState s_audio;
+WiiDspMailbox g_wii_dsp_mailbox;
 
 static uint32_t mask_value(uint32_t value, uint32_t size) {
     if (size == 1) return value & 0xFFu;
@@ -82,6 +81,7 @@ static uint32_t canonical_audio_ea(uint32_t ea) {
 
 void wii_audio_reset(void) {
     memset(&s_audio, 0, sizeof(s_audio));
+    g_wii_dsp_mailbox = (WiiDspMailbox){0};
     s_audio.dsp_control = DSP_CTRL_HALT | DSP_CTRL_INIT;
     dsp_hle_reset();
     s_audio.last_cycles = guest_clock_cycles();
@@ -201,15 +201,20 @@ void wii_audio_tick(void) {
     advance_ai_counter((uint32_t)(ais_scaled / GUEST_CLOCK_CPU_HZ));
 }
 
+void wii_audio_send_mails(const uint32_t *mails, uint32_t count) {
+    wii_audio_tick();
+    for (uint32_t i = 0; i < count; ++i) dsp_hle_cpu_mail(mails[i]);
+}
+
 static void write16(uint32_t ea, uint16_t value) {
     switch (ea) {
     case WII_DSP_MAIL_TO_DSP_HI:
-        s_audio.dsp_mail_to_hi = value;
+        g_wii_dsp_mailbox.to_hi = value;
         return;
     case WII_DSP_MAIL_TO_DSP_LO:
-        s_audio.dsp_mail_to_lo = value;
-        dsp_hle_cpu_mail(((uint32_t)s_audio.dsp_mail_to_hi << 16) | s_audio.dsp_mail_to_lo);
-        s_audio.dsp_mail_to_hi &= 0x7FFFu;
+        g_wii_dsp_mailbox.to_lo = value;
+        dsp_hle_cpu_mail((uint32_t)g_wii_dsp_mailbox.to_hi << 16 | value);
+        g_wii_dsp_mailbox.to_hi &= 0x7FFFu;
         return;
     case WII_DSP_CONTROL:
         if (value & DSP_CTRL_RESET) s_audio.dma_control = 0;
@@ -305,8 +310,8 @@ void wii_audio_write(uint32_t ea, uint32_t value, uint32_t size) {
 static uint16_t read16(uint32_t ea) {
     uint32_t value = 0;
     switch (ea) {
-    case WII_DSP_MAIL_TO_DSP_HI: value = s_audio.dsp_mail_to_hi; break;
-    case WII_DSP_MAIL_TO_DSP_LO: value = s_audio.dsp_mail_to_lo; break;
+    case WII_DSP_MAIL_TO_DSP_HI: value = g_wii_dsp_mailbox.to_hi; break;
+    case WII_DSP_MAIL_TO_DSP_LO: value = g_wii_dsp_mailbox.to_lo; break;
     case WII_DSP_MAIL_FROM_DSP_HI: value = dsp_hle_read_mail_hi(); break;
     case WII_DSP_MAIL_FROM_DSP_LO: value = dsp_hle_read_mail_lo(); break;
     case WII_DSP_CONTROL: value = s_audio.dsp_control; break;
