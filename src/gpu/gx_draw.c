@@ -784,7 +784,9 @@ static void on_primitive(void *user, GXPrimitive prim, uint8_t vat,
 }
 
 void gx_draw_suspend(GXDrawPipeline *p) {
-    if (p->live) gx_efb_release_targets(&p->efb);
+    if (!p->live) return;
+    gx_texture_cache_suspend(&p->texture);
+    gx_efb_release_targets(&p->efb);
 }
 
 void gx_draw_resume(GXDrawPipeline *p) {

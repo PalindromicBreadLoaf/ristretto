@@ -12,6 +12,8 @@
 #include <gx2/mem.h>
 #include <gx2/state.h>
 
+#include "gpu/gx_mem1.h"
+
 #define SEGMENTS     4u
 #define SEGMENT_SIZE GX_STREAM_MAX_RESERVE
 #define ALIGNMENT    0x100u
@@ -48,7 +50,7 @@ bool gx_stream_init(void) {
 void gx_stream_shutdown(bool wait_for_gpu) {
     if (wait_for_gpu) GX2DrawDone();
     for (; s_stream.retired_count; --s_stream.retired_count) {
-        free(s_stream.retired[s_stream.retired_head].memory);
+        gx_mem1_free(s_stream.retired[s_stream.retired_head].memory);
         s_stream.retired_head = (s_stream.retired_head + 1u) % RETIRE_CAP;
     }
     free(s_stream.ring);
@@ -106,7 +108,7 @@ void gx_stream_collect(bool wait) {
     while (s_stream.retired_count) {
         Retired *oldest = &s_stream.retired[s_stream.retired_head];
         if (!wait && oldest->stamp > done) break;
-        free(oldest->memory);
+        gx_mem1_free(oldest->memory);
         s_stream.retired_head = (s_stream.retired_head + 1u) % RETIRE_CAP;
         --s_stream.retired_count;
     }

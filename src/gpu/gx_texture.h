@@ -122,6 +122,7 @@ struct GXTextureCopy {
     uint32_t       height;
     GXGuestSum     guest_sum;
     uint32_t       last_used;
+    uint32_t       last_frame;
     uint32_t       epoch;
     uint32_t       serial;    // of the copy command that filled it
     GXTextureFormat layout;
@@ -204,6 +205,8 @@ void gx_texture_cache_apply_bp(GXTextureCache *cache, uint8_t reg, uint32_t valu
 // Compare guest memory again before the next use of each texture.
 void gx_texture_cache_new_epoch(GXTextureCache *cache);
 void gx_texture_cache_new_frame(GXTextureCache *cache);
+
+void gx_texture_cache_suspend(GXTextureCache *cache);
 
 GXTextureCopy *gx_texture_cache_begin_copy(GXTextureCache *cache, const GXTextureCopyDesc *desc);
 

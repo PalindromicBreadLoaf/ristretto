@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "gpu/gx_mem1.h"
 #include "gpu/gx_stream.h"
 #include "mem/wii_dirty.h"
 
@@ -645,7 +646,7 @@ static void trim_to_budget(GXTextureCache *cache, uint32_t incoming) {
     }
 }
 
-static uint32_t allocate_texture(GXTextureCache *cache, GX2Texture *texture) {
+static void describe_texture(GX2Texture *texture) {
     GX2Surface *surface = &texture->surface;
     surface->dim = GX2_SURFACE_DIM_TEXTURE_2D;
     surface->depth = 1;
@@ -653,6 +654,11 @@ static uint32_t allocate_texture(GXTextureCache *cache, GX2Texture *texture) {
     texture->viewNumMips = surface->mipLevels;
     texture->viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(surface);
+}
+
+static uint32_t allocate_texture(GXTextureCache *cache, GX2Texture *texture) {
+    GX2Surface *surface = &texture->surface;
+    describe_texture(texture);
     const uint32_t mips = (surface->imageSize + surface->alignment - 1u) &
                           ~(surface->alignment - 1u);
     const uint32_t bytes = mips + surface->mipmapSize;
@@ -887,7 +893,7 @@ void gx_texture_cache_destroy(GXTextureCache *cache) {
     for (uint32_t i = 0; cache->entry && i < GX_TEXTURE_CACHE_CAP; ++i)
         if (cache->entry[i].valid) free(cache->entry[i].texture.surface.image);
     for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i)
-        free(cache->copy[i].texture.surface.image);
+        gx_mem1_free(cache->copy[i].texture.surface.image);
     free(cache->entry);
     free(cache->tmem);
     memset(cache, 0, sizeof(*cache));
@@ -988,6 +994,7 @@ static GX2Texture *find_copy(GXTextureCache *cache, const GXTextureDesc *desc) {
             continue;
         if (!copy_current(cache, copy)) return NULL;
         copy->last_used = ++cache->clock;
+        copy->last_frame = cache->frame;
         return &copy->texture;
     }
     return NULL;
@@ -1060,6 +1067,54 @@ static void copy_format(const GXTextureCopyDesc *desc, GXTextureCopy *out) {
 }
 
 #define COPY_KEEP 256u      // later kept copies
+#define MEM1_KEEP 60u       // frames
+
+static void aim_copy(GXTextureCopy *copy) {
+    copy->target.surface = copy->texture.surface;
+    copy->target.viewNumSlices = 1;
+    GX2InitColorBufferRegs(&copy->target);
+    GX2InitTextureRegs(&copy->texture);
+}
+
+static void leave_mem1(GXTextureCache *cache, GXTextureCopy *copy) {
+    void *const image = copy->texture.surface.image;
+    if (!gx_mem1_holds(image)) return;
+    GX2Texture moved;
+    if (copy->valid && copy_tiled(cache, &moved, &copy->texture)) {
+        copy->texture = moved;
+        aim_copy(copy);
+    } else {
+        copy->texture.surface.image = NULL;
+        copy->valid = false;
+    }
+    gx_stream_retire(image);
+    cache->unit_dirty = 0xFF;
+}
+
+void gx_texture_cache_suspend(GXTextureCache *cache) {
+    if (!cache) return;
+    for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i) leave_mem1(cache, &cache->copy[i]);
+    gx_stream_collect(true);
+}
+
+static void enter_mem1(GXTextureCache *cache, GXTextureCopy *copy) {
+    GX2Surface *surface = &copy->texture.surface;
+    if (gx_mem1_holds(surface->image)) return;
+    void *const image = gx_mem1_alloc(surface->imageSize, surface->alignment);
+    if (image) {
+        gx_stream_retire(surface->image);
+        surface->image = image;
+        return;
+    }
+    for (uint32_t i = 0; i < GX_TEXTURE_COPY_CAP; ++i) {
+        GXTextureCopy *other = &cache->copy[i];
+        if (other == copy || cache->frame - other->last_frame <= MEM1_KEEP ||
+            !gx_mem1_holds(other->texture.surface.image))
+            continue;
+        leave_mem1(cache, other);
+        return;
+    }
+}
 
 GXTextureCopy *gx_texture_cache_begin_copy(GXTextureCache *cache, const GXTextureCopyDesc *desc) {
     if (!cache || !desc || !desc->width || !desc->height) return NULL;
@@ -1100,17 +1155,20 @@ GXTextureCopy *gx_texture_cache_begin_copy(GXTextureCache *cache, const GXTextur
         slot->texture.surface.format = format;
         slot->texture.surface.use = GX2_SURFACE_USE_TEXTURE_COLOR_BUFFER_TV;
         slot->texture.surface.tileMode = GX2_TILE_MODE_DEFAULT;
-        if (!allocate_texture(cache, &slot->texture)) {
+        describe_texture(&slot->texture);
+    }
+    enter_mem1(cache, slot);
+    if (!slot->texture.surface.image) {
+        const uint32_t bytes = allocate_texture(cache, &slot->texture);
+        if (!bytes) {
             memset(slot, 0, sizeof(*slot));
             return NULL;
         }
-        slot->target.surface = slot->texture.surface;
-        slot->target.viewNumSlices = 1;
-        GX2InitColorBufferRegs(&slot->target);
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU, slot->texture.surface.image, bytes);
     }
     slot->texture.compMap = layout.texture.compMap;
     memcpy(slot->source, layout.source, sizeof slot->source);
-    GX2InitTextureRegs(&slot->texture);
+    aim_copy(slot);
     slot->dst_ea = dst_ea;
     slot->size = desc->dst_size;
     slot->layout = gx_texture_copy_layout(desc->format);
@@ -1129,6 +1187,7 @@ GXTextureCopy *gx_texture_cache_begin_copy(GXTextureCache *cache, const GXTextur
         return NULL;
     slot->epoch = cache->epoch;
     slot->last_used = ++cache->clock;
+    slot->last_frame = cache->frame;
     slot->valid = true;
     cache->unit_dirty = 0xFF;
     slot->serial = ++cache->copies_made;
