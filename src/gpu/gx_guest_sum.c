@@ -10,7 +10,6 @@
 #define LINE       32u
 #define STEP       (LINE * GX_GUEST_SUM_PARTS)
 #define SMALL      1024u
-#define READ_AHEAD 2u
 
 typedef uint32_t __attribute__((aligned(1), may_alias)) UnalignedU32;
 
@@ -26,10 +25,7 @@ static inline void mix_line(uint32_t *a, uint32_t *b, const uint8_t *line) {
 }
 
 static uint32_t finish_part(const uint8_t *data, uint32_t size, uint32_t at, uint32_t a, uint32_t b) {
-    for (; at + LINE <= size; at += STEP) {
-        __builtin_prefetch(data + at + READ_AHEAD * STEP);
-        mix_line(&a, &b, data + at);
-    }
+    for (; at + LINE <= size; at += STEP) mix_line(&a, &b, data + at);
     for (; at < size; ++at) a = (a ^ data[at]) * 0x01000193u;
     return a ^ (b >> 15 | b << 17);
 }
@@ -49,11 +45,8 @@ void gx_guest_sum_begin(GXGuestSumPass *pass, uint32_t size) {
 
 void gx_guest_sum_read(GXGuestSumPass *pass, const uint8_t *data, uint32_t end) {
     for (; pass->at + STEP <= end; pass->at += STEP)
-        for (uint32_t i = 0; i < GX_GUEST_SUM_PARTS; ++i) {
-            const uint8_t *line = data + pass->at + i * LINE;
-            __builtin_prefetch(line + 4u * LINE);
-            mix_line(&pass->a[i], &pass->b[i], line);
-        }
+        for (uint32_t i = 0; i < GX_GUEST_SUM_PARTS; ++i)
+            mix_line(&pass->a[i], &pass->b[i], data + pass->at + i * LINE);
 }
 
 void gx_guest_sum_end(GXGuestSum *sum, const GXGuestSumPass *pass, uint32_t ea, const uint8_t *data,

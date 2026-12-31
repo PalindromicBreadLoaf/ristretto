@@ -256,7 +256,6 @@ static int decode_to(uint8_t *dst, int pitch, const uint8_t *src, int width, int
             int x = 0;
             for (; lines && x + 8 <= width; x += 8, src += 128) {
                 for (int line = 0; line < 4; ++line) {
-                    __builtin_prefetch(src + 256 + line * 32);
                     claim_line(row + line * pitch * 4 + x * 4);
                 }
                 decode_rgba8_tile(row + x * 4, pitch * 4, src);
@@ -696,7 +695,6 @@ int gx_texture_untile_i8(uint8_t *dst, uint32_t pitch, const uint8_t *src, uint3
         uint8_t *line = dst + (size_t)y * pitch;
         for (uint32_t x = 0; x < width; x += 8, src += 32) {
             const uint32_t part = width - x < 8u ? width - x : 8u;
-            __builtin_prefetch(src + 128);
             if (lines && rows == 4u && !(x & 31u) && x + 32u <= width)
                 for (uint32_t row = 0; row < 4u; ++row) claim_line(line + row * pitch + x);
             if (part == 8u && rows == 4u) {
