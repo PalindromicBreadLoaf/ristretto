@@ -73,6 +73,7 @@ typedef struct {
     uint32_t wgp_ptr;
     uint32_t mail_ptr;
     uint32_t dirty_page;    // address of g_wii_dirty.page
+    uint32_t code_lines;
     uint32_t irq_hint;      // an interrupt is waiting for the guest to set MSR[EE]
     uint32_t timebase_end;
     uint32_t timebase_upper;
@@ -190,6 +191,7 @@ static uint8_t  *s_code_lines;       // one bit per 32-byte MEM1/MEM2 line holdi
 static uint8_t  *s_hardware_sites;   // one bit per guest word known to touch hardware
 static uint8_t  *s_wide_sites;       // one bit per guest word needing a full address translation
 #define PHYS_LINES ((WII_MEM2_PHYS + WII_MEM2_SIZE) >> 5)
+#define CODE_LINE_BYTES ((WII_FASTMEM_MASK + 1u) >> 8)
 static uint32_t s_generation;
 
 static PpcXlateSession s_session;
@@ -359,7 +361,7 @@ void ppc_xlate_invalidate_cache(void) {
         if (slot)
             *slot = s_stub_dispatch;
     }
-    memset(s_code_lines, 0, PHYS_LINES / 8u);
+    memset(s_code_lines, 0, CODE_LINE_BYTES);
     memset(s_hardware_sites, 0, PHYS_LINES);
     memset(s_wide_sites, 0, PHYS_LINES);
     s_block_count = 0;
@@ -406,7 +408,7 @@ static bool translator_init(void) {
 
     s_blocks = malloc(BLOCK_CAP * sizeof *s_blocks);
     s_map = malloc(MAP_CAP * sizeof *s_map);
-    s_code_lines = calloc(1, PHYS_LINES / 8u);
+    s_code_lines = calloc(1, CODE_LINE_BYTES);
     s_hardware_sites = calloc(1, PHYS_LINES);
     s_wide_sites = calloc(1, PHYS_LINES);
     if (!s_blocks || !s_map || !s_code_lines || !s_hardware_sites || !s_wide_sites)
@@ -1333,6 +1335,20 @@ static bool emit_system31(uint32_t pc, uint32_t w) {
         B.fp_checked = false;
         return true;
     }
+    case 982: {        // icbi
+        const uint32_t rb = read_gpr(F_B(w)), s = scratch(), lines = scratch();
+        if (F_A(w) != 0)
+            emit(op_add(s, read_gpr(F_A(w)), rb));
+        emit(op_rlwinm(s, F_A(w) != 0 ? s : rb, 24, 11, 31));
+        emit(op_lwz(lines, R_CTX, OFF(code_lines)));
+        emit(enc_x(31, s, lines, s, 87));       // lbzx
+        emit(op_cmpwi(s, 0));
+        const uint32_t skip = s_len;
+        emit(0);
+        emit_interp(pc);
+        s_code[skip] = op_skip_if(CR_EQ, true, s_len - skip - 1u);
+        return true;
+    }
     case 371: {        // mftb
         const uint32_t dst = write_target(d);
         if (spr == 269u) {
@@ -2022,6 +2038,7 @@ PpcXlateResult ppc_xlate_run(PpcContext *ctx, uint32_t stop_pc, uint64_t max_cyc
     s_jit.wgp_ptr = (uint32_t)(uintptr_t)s_wgp;
     s_jit.mail_ptr = (uint32_t)(uintptr_t)s_mails;
     s_jit.dirty_page = (uint32_t)(uintptr_t)g_wii_dirty.page;
+    s_jit.code_lines = (uint32_t)(uintptr_t)s_code_lines;
     s_stop_pc = stop_pc;
     s_max_cycles = max_cycles;
     s_status = PPC_XLATE_OK;
