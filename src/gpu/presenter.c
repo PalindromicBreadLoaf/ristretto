@@ -74,6 +74,13 @@ static const float sFullscreenPos[] = {
      1.0f,  1.0f,
 };
 
+static const float sNarrowPos[] = {
+    -0.75f, -1.0f,
+     0.75f, -1.0f,
+    -0.75f,  1.0f,
+     0.75f,  1.0f,
+};
+
 static const float sWhite[] = {
     1.0f, 1.0f, 1.0f, 1.0f,
     1.0f, 1.0f, 1.0f, 1.0f,
@@ -204,7 +211,7 @@ static bool updateXfbTexture(GX2Texture *texture, uint32_t xfb_ea, uint32_t line
 
 static struct {
     WHBGfxShaderGroup group;
-    GX2RBuffer pattern_pos, pattern_color, texcoord, full_pos, white;
+    GX2RBuffer pattern_pos, pattern_color, texcoord, full_pos, narrow_pos, white;
     GX2Texture pattern, xfb;
     GX2Sampler point, linear;
     Gx2BoundShader bound;
@@ -237,6 +244,7 @@ bool presenter_init(void) {
         !makeAttributeBuffer(&s_present.pattern_color, sColours, 4 * sizeof(float), 4) ||
         !makeAttributeBuffer(&s_present.texcoord, sTexCoords, 2 * sizeof(float), 4) ||
         !makeAttributeBuffer(&s_present.full_pos, sFullscreenPos, 2 * sizeof(float), 4) ||
+        !makeAttributeBuffer(&s_present.narrow_pos, sNarrowPos, 2 * sizeof(float), 4) ||
         !makeAttributeBuffer(&s_present.white, sWhite, 4 * sizeof(float), 4))
         return false;
     GX2InitSampler(&s_present.point, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_POINT);
@@ -274,6 +282,7 @@ void presenter_shutdown(void) {
     GX2RDestroyBufferEx(&s_present.pattern_color, 0);
     GX2RDestroyBufferEx(&s_present.texcoord, 0);
     GX2RDestroyBufferEx(&s_present.full_pos, 0);
+    GX2RDestroyBufferEx(&s_present.narrow_pos, 0);
     GX2RDestroyBufferEx(&s_present.white, 0);
     WHBGfxFreeShaderGroup(&s_present.group);
     memset(&s_present, 0, sizeof s_present);
@@ -313,8 +322,9 @@ static void clear_screen(bool tv, float r, float g, float b) {
     GX2SetContextState(tv ? WHBGfxGetTVContextState() : WHBGfxGetDRCContextState());
 }
 
-static void draw_screen(bool tv, const GX2Texture *texture, bool pattern) {
+static void draw_screen(bool tv, const GX2Texture *texture, bool pattern, bool narrow) {
     if (!texture || pattern) clear_screen(tv, 0.1f, 0.1f, 0.12f);
+    else if (narrow) clear_screen(tv, 0.0f, 0.0f, 0.0f);
     if (!texture) return;
     GX2SetDepthOnlyControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS);
     const bool generated = s_present.generated && !pattern;
@@ -323,7 +333,7 @@ static void draw_screen(bool tv, const GX2Texture *texture, bool pattern) {
     GX2PixelShader  *ps = generated ? &s_present.bound.ps : s_present.group.pixelShader;
     drawQuadPass(fs, vs, ps, ps->samplerVars[0].location, texture,
                  pattern ? &s_present.point : &s_present.linear,
-                 pattern ? &s_present.pattern_pos : &s_present.full_pos,
+                 pattern ? &s_present.pattern_pos : narrow ? &s_present.narrow_pos : &s_present.full_pos,
                  pattern ? &s_present.pattern_color : &s_present.white, &s_present.texcoord);
 }
 
@@ -354,10 +364,10 @@ bool presenter_update(GXDrawPipeline *draw, const PresenterView *view) {
 
     if (draw) gx_draw_release_context(draw);
     WHBGfxBeginRenderTV();
-    draw_screen(true, texture, pattern);
+    draw_screen(true, texture, pattern, view->narrow && GX2GetSystemTVAspectRatio() == GX2_ASPECT_RATIO_16_9);
     WHBGfxFinishRenderTV();
     WHBGfxBeginRenderDRC();
-    draw_screen(false, texture, pattern);
+    draw_screen(false, texture, pattern, view->narrow);
     WHBGfxFinishRenderDRC();
     GX2SwapScanBuffers();
     __atomic_fetch_add(&s_present.count, 1u, __ATOMIC_RELAXED);

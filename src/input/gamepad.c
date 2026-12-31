@@ -21,16 +21,15 @@
 #define STICK_AS_PAD   0.5f
 #define PULSE_MS       120u
 
-typedef enum { HOLD_NUNCHUK, HOLD_UPRIGHT, HOLD_SIDEWAYS, HOLD_COUNT } Hold;
-
 static WiimoteInput s_input = {
     .battery = 4, .nunchuk = true, .accel = {0, 0, 1}, .nunchuk_accel = {0, 0, 1},
 };
 static bool   s_shaking;
 static OSTime s_shake_start;
-static Hold   s_hold;
+static GamepadHold s_hold;
 static OSTime s_hold_changed;
 static bool   s_reads_gyro;
+static float  s_touch_width = 1.0f;
 static float  s_level_sin, s_level_cos = 1.0f;
 
 static float clamp_unit(float v) {
@@ -159,9 +158,15 @@ static void update_pointer(const VPADStatus *pad, OSTime now) {
     s_input.pointer_x = clamp_unit(s_input.pointer_x + dx * step);
     s_input.pointer_y = clamp_unit(s_input.pointer_y - dy * step);
     if (touched) {
-        s_input.pointer_x = clamp_unit((float)touch.x / 640.0f - 1.0f);
+        s_input.pointer_x = clamp_unit(((float)touch.x / 640.0f - 1.0f) / s_touch_width);
         s_input.pointer_y = clamp_unit((float)touch.y / 360.0f - 1.0f);
     }
+}
+
+void gamepad_set_up(GamepadHold hold, bool narrow) {
+    s_hold = hold;
+    s_input.nunchuk = hold == HOLD_NUNCHUK;
+    s_touch_width = narrow ? 0.75f : 1.0f;
 }
 
 bool gamepad_poll(void) {
@@ -180,7 +185,7 @@ bool gamepad_poll(void) {
     last_read = now;
 
     if (pad.trigger & VPAD_BUTTON_STICK_L) {
-        s_hold = (Hold)((s_hold + 1u) % HOLD_COUNT);
+        s_hold = (GamepadHold)((s_hold + 1u) % HOLD_COUNT);
         s_hold_changed = now;
     }
     s_input.nunchuk = s_hold == HOLD_NUNCHUK;

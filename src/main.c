@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "host_log.h"
+#include "options.h"
 #include "selftest.h"
 #include "version.h"
 #include "boot/boot.h"
@@ -34,6 +35,7 @@
 #include "gpu/gx_thread.h"
 #include "gpu/presenter.h"
 #include "input/controller.h"
+#include "input/gamepad.h"
 #include "input/wii_remote.h"
 #include "ios/ios_ipc.h"
 #include "ios/mocha.h"
@@ -52,6 +54,7 @@ static bool g_disc_mounted;
 static bool g_sd_mounted;
 static bool g_have_common_keys;
 static const char *g_boot_problem;
+static bool g_log_on_sd;
 
 static bool ensureSdCardMounted(void) {
     if (g_sd_mounted) return true;
@@ -66,9 +69,12 @@ static bool startLog(void) {
         return false;
     }
     char path[256];
+    snprintf(path, sizeof(path), "%s/wiiu/apps/ristretto/settings.txt", WHBGetSdCardMountPath());
+    options_load(path);
+    g_log_on_sd = options_get(OPTION_LOG) == LOG_ON;
     snprintf(path, sizeof(path), "%s/wiiu/apps/ristretto/ristretto-debug.log",
              WHBGetSdCardMountPath());
-    return host_log_start(path);
+    return host_log_start(g_log_on_sd ? path : NULL);
 }
 
 static void logVersion(void) {
@@ -384,7 +390,8 @@ static void loadAndRunGuestDol(void) {
         .read_guest = gxReadGuest,
         .notify_bp = gxNotifyBp,
     };
-    const bool capture_gx = gx_thread_begin_guest(&gx_callbacks);
+    const bool capture_gx =
+        gx_thread_begin_guest(&gx_callbacks, options_get(OPTION_RESOLUTION) == RESOLUTION_960P ? 2u : 1u);
     wii_pe_set_efb_peek(gx_peek_read);
     if (capture_gx) {
         wii_cp_set_sink(gx_thread_push, NULL);
@@ -498,10 +505,26 @@ static bool processRunning(void) {
     }
 }
 
+static void applyOptions(void) {
+    static const GamepadHold holds[] = {
+        [GAMEPAD_NUNCHUK] = HOLD_NUNCHUK, [GAMEPAD_UPRIGHT] = HOLD_UPRIGHT, [GAMEPAD_SIDEWAYS] = HOLD_SIDEWAYS};
+    const bool narrow = options_get(OPTION_ASPECT) == ASPECT_NARROW;
+    options_log();
+    ios_ipc_set_wide(!narrow);
+    gx_thread_set_narrow(narrow);
+    gamepad_set_up(holds[options_get(OPTION_GAMEPAD)], narrow);
+}
+
+static const char *whereToLook(void) {
+    return g_log_on_sd ? "See ristretto-debug.log for more info."
+                       : "Please enable logging to help debug.";
+}
+
 static void startGuest(void) {
 #ifdef RISTRETTO_DEBUG
     selftest_run();
 #endif
+    applyOptions();
     tryLoadDolFromSd();
     ios_ipc_vwii_nand_spike();
     mountDisc();
@@ -543,7 +566,7 @@ int main(int argc, char **argv) {
         if (!g_guest_run.active) {
             if (choice == LAUNCHER_PICKED)
                 launcher_failure("This game could not be started",
-                                 g_boot_problem ? g_boot_problem : "See ristretto-debug.log for more info.");
+                                 g_boot_problem ? g_boot_problem : whereToLook());
             else if (g_sd_mounted)
                 launcher_failure("No games found", "Put .wbfs or .iso files in the wbfs folder of the SD card.");
             else
@@ -577,7 +600,7 @@ int main(int argc, char **argv) {
             g_guest_xfb = LAUNCHER_XFB_EA;
             audio_out_silence();
             controller_silence();
-            launcher_failure("The game has stopped", "See ristretto-debug.log for info.");
+            launcher_failure("The game has stopped", whereToLook());
         }
 
         static OSTime next_progress;

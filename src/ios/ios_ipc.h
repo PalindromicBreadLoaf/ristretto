@@ -80,6 +80,8 @@ typedef struct IosDevice {
 // Register the inbuilt device stubs
 void ios_ipc_init(void);
 
+void ios_ipc_set_wide(bool wide);
+
 void ios_ipc_shutdown(void);
 
 // Attach a disc image for /dev/di to loop its reads back over.

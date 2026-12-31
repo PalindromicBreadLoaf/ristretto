@@ -23,7 +23,7 @@
 #include "gpu/gx_tev.h"
 #include "gpu/shader_gen.h"
 
-static uint32_t s_scale = GX_EFB_SCALE;
+static uint32_t s_scale = 1;
 
 static const float kIdentity[16] = {
     1.0f, 0.0f, 0.0f, 0.0f,

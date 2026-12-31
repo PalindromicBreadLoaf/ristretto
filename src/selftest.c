@@ -48,6 +48,7 @@
 #include "mem/wii_mmio.h"
 #include "mem/wii_si.h"
 #include "mem/wii_vi.h"
+#include "options.h"
 #include "ui/banner_archive.h"
 #include "ui/picture.h"
 
@@ -269,6 +270,7 @@ void selftest_run(void) {
     }
     WHBLogPrintf("netkd selftest: %s", netkd_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("wiimote selftest: %s", wiimote_selftest() ? "PASS" : "FAIL");
+    WHBLogPrintf("options selftest: %s", options_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("gamepad selftest: %s", gamepad_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("wii remote selftest: %s", wii_remote_selftest() ? "PASS" : "FAIL");
     WHBLogPrintf("controller selftest: %s", controller_selftest() ? "PASS" : "FAIL");

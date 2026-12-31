@@ -45,6 +45,7 @@ static struct {
     uint32_t xfb_ea;
     uint32_t xfb_lines;
     bool     idle_pattern;
+    bool     narrow;
 } s_gx;
 
 static GXSubmitter s_submit;
@@ -71,7 +72,8 @@ static bool run_commands(void) {
 
 static void show(void) {
     const PresenterView view = {
-        .xfb_ea = LOAD(xfb_ea), .lines = LOAD(xfb_lines), .idle_pattern = LOAD(idle_pattern)};
+        .xfb_ea = LOAD(xfb_ea), .lines = LOAD(xfb_lines), .idle_pattern = LOAD(idle_pattern),
+        .narrow = LOAD(narrow)};
     if (presenter_update(s_gx.guest ? &s_submit.draw : NULL, &view) && s_gx.guest)
         gx_submit_begin_frame(&s_submit);
 }
@@ -226,8 +228,8 @@ static void begin_guest(void *user) {
     if (!gpu_load_start()) WHBLogPrint("gpu_load: thread creation failed");
 }
 
-bool gx_thread_begin_guest(const GXDrawCallbacks *callbacks) {
-    gx_efb_set_scale(GX_EFB_SCALE);
+bool gx_thread_begin_guest(const GXDrawCallbacks *callbacks, uint32_t scale) {
+    gx_efb_set_scale(scale);
     gx_thread_call(begin_guest, (void *)callbacks);
     return s_gx.guest;
 }
@@ -260,6 +262,10 @@ void gx_thread_set_display(uint32_t xfb_ea, uint32_t lines, bool idle_pattern) {
     STORE(xfb_lines, lines);
     STORE(idle_pattern, idle_pattern);
     STORE(xfb_ea, xfb_ea);
+}
+
+void gx_thread_set_narrow(bool narrow) {
+    STORE(narrow, narrow);
 }
 
 const GXSubmitter *gx_thread_submitter(void) {

@@ -96,6 +96,7 @@ void launcher_failure(const char *title, const char *detail) {
     draw_text(MARGIN, 230, 26, WHITE, title);
     draw_text(MARGIN, 264, 16, GREY, detail);
     draw_text(MARGIN, HEIGHT - 32u, 15, GREY, "Press HOME to close Ristretto.");
+    gx_thread_set_narrow(false);
     show();
 }
 

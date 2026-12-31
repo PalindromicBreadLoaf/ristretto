@@ -43,6 +43,13 @@
 #define VWII_NAND_MOUNT  "/vol/storage_slccmpt01"
 #define VWII_NAND_DMA_CHUNK 0x4000u
 
+typedef struct {
+    const uint8_t *bytes;
+    uint32_t at, size;
+} Overlay;
+
+#define MAX_OVERLAYS 2u
+
 typedef enum {
     IOS_FD_DEVICE,
     IOS_FD_VWII_FILE,
@@ -56,9 +63,7 @@ static struct {
     uint32_t size;
     uint32_t position;
     bool writable;
-    const uint8_t *overlay;    // bytes shown rather than the actual file's
-    uint32_t overlay_at;
-    uint32_t overlay_size;
+    Overlay overlays[MAX_OVERLAYS];
     bool is_sysconf;
 } s_fds[IOS_MAX_FDS];
 static uint32_t s_current_block;
@@ -1052,57 +1057,80 @@ static int32_t fs_delete(uint32_t path_ea) {
 #define SETTING_TXT_PATH "/title/00000001/00000002/data/setting.txt"
 
 static uint8_t s_setting_overlay[SETTING_TXT_SIZE];
-static uint8_t s_language_shown, s_language_real;
+static bool s_wide = true;
 
-static void overlay_region(int32_t fd, const char *path) {
-    s_fds[fd].overlay = NULL;
+enum { SHOWN_LANGUAGE, SHOWN_ASPECT, SHOWN_COUNT };
+static struct {
+    const char *name;
+    uint8_t shown, real;
+} s_shown[SHOWN_COUNT] = {[SHOWN_LANGUAGE] = {.name = "IPL.LNG"}, [SHOWN_ASPECT] = {.name = "IPL.AR"}};
+_Static_assert(SHOWN_COUNT <= MAX_OVERLAYS, "one overlay for each");
+
+void ios_ipc_set_wide(bool wide) {
+    s_wide = wide;
+}
+
+static void overlay_sysconf(int32_t fd, uint32_t size, bool on_disc, char region) {
+    for (uint32_t i = 0; i < SHOWN_COUNT; ++i) {
+        const uint8_t *value;
+        uint32_t len;
+        if (i == SHOWN_LANGUAGE && !on_disc) continue;
+        if (!sysconf_find(s_vwii_dma, size, SYSCONF_BYTE, s_shown[i].name, &value, &len)) continue;
+        s_shown[i].real = *value;
+        s_shown[i].shown = i == SHOWN_ASPECT ? s_wide : region_match_language(region, *value);
+        if (s_shown[i].shown == s_shown[i].real) continue;
+        s_fds[fd].overlays[i] = (Overlay){&s_shown[i].shown, (uint32_t)(value - s_vwii_dma), 1};
+        WHBLogPrintf("sysconf: %s is %u on the console. The game sees %u", s_shown[i].name, s_shown[i].real,
+                     s_shown[i].shown);
+    }
+}
+
+static void overlay_settings(int32_t fd, const char *path) {
+    memset(s_fds[fd].overlays, 0, sizeof s_fds[fd].overlays);
     s_fds[fd].is_sysconf = strcmp(path, SYSCONF_PATH) == 0;
-    const bool is_setting = strcmp(path, SETTING_TXT_PATH) == 0;
-    if ((!s_fds[fd].is_sysconf && !is_setting) || !s_disc || !s_disc->valid) return;
+    const bool is_setting = strcmp(path, SETTING_TXT_PATH) == 0, on_disc = s_disc && s_disc->valid;
+    if (!s_fds[fd].is_sysconf && !(is_setting && on_disc)) return;
 
     const FSAFileHandle file = s_fds[fd].vwii_file;
-    const char region = s_disc->game_id[3];
+    const char region = on_disc ? s_disc->game_id[3] : 0;
     const FSError got = FSAReadFile(s_vwii_nand.client, s_vwii_dma, 1, sizeof(s_vwii_dma), file, 0);
     FSASetPosFile(s_vwii_nand.client, file, 0);
     if (got <= 0) return;
 
-    if (is_setting) {
-        if (got != SETTING_TXT_SIZE) return;
-        memcpy(s_setting_overlay, s_vwii_dma, SETTING_TXT_SIZE);
-        if (!region_match_setting_txt(region, s_setting_overlay)) return;
-        s_fds[fd].overlay = s_setting_overlay;
-        s_fds[fd].overlay_at = 0;
-        s_fds[fd].overlay_size = SETTING_TXT_SIZE;
-        WHBLogPrint("region: console area differs from the disc's");
+    if (s_fds[fd].is_sysconf) {
+        overlay_sysconf(fd, (uint32_t)got, on_disc, region);
         return;
     }
-    const uint8_t *language;
-    uint32_t len;
-    if (!sysconf_find(s_vwii_dma, (uint32_t)got, SYSCONF_BYTE, "IPL.LNG", &language, &len)) return;
-    s_language_real = *language;
-    s_language_shown = region_match_language(region, *language);
-    if (s_language_shown == s_language_real) return;
-    s_fds[fd].overlay = &s_language_shown;
-    s_fds[fd].overlay_at = (uint32_t)(language - s_vwii_dma);
-    s_fds[fd].overlay_size = 1;
-    WHBLogPrintf("region: console language %u is not on this disc. Instead using %u",
-                 s_language_real, s_language_shown);
+    if (got != SETTING_TXT_SIZE) return;
+    memcpy(s_setting_overlay, s_vwii_dma, SETTING_TXT_SIZE);
+    if (!region_match_setting_txt(region, s_setting_overlay)) return;
+    s_fds[fd].overlays[0] = (Overlay){s_setting_overlay, 0, SETTING_TXT_SIZE};
+    WHBLogPrint("region: console area differs from the disc's");
 }
 
-static void restore_language(const char *host_path) {
-    if (s_language_shown == s_language_real) return;
+static void restore_sysconf(const char *host_path) {
+    bool differs = false;
+    for (uint32_t i = 0; i < SHOWN_COUNT; ++i) differs |= s_shown[i].shown != s_shown[i].real;
+    if (!differs) return;
     FSAFileHandle file = 0;
     if (FSAOpenFileEx(s_vwii_nand.client, host_path, "r+", (FSMode)0, FS_OPEN_FLAG_NONE, 0,
                       &file) != FS_ERROR_OK)
         return;
-    const uint8_t *language;
-    uint32_t len;
     const FSError got = FSAReadFile(s_vwii_nand.client, s_vwii_dma, 1, sizeof(s_vwii_dma), file, 0);
-    if (got > 0 &&
-        sysconf_find(s_vwii_dma, (uint32_t)got, SYSCONF_BYTE, "IPL.LNG", &language, &len) &&
-        *language == s_language_shown &&
-        FSASetPosFile(s_vwii_nand.client, file, (uint32_t)(language - s_vwii_dma)) == FS_ERROR_OK) {
-        s_vwii_dma[0] = s_language_real;
+    uint32_t at[SHOWN_COUNT];
+    bool replace[SHOWN_COUNT] = {false};
+    for (uint32_t i = 0; got > 0 && i < SHOWN_COUNT; ++i) {
+        const uint8_t *value;
+        uint32_t len;
+        if (s_shown[i].shown == s_shown[i].real ||
+            !sysconf_find(s_vwii_dma, (uint32_t)got, SYSCONF_BYTE, s_shown[i].name, &value, &len))
+            continue;
+        at[i] = (uint32_t)(value - s_vwii_dma);
+        replace[i] = *value == s_shown[i].shown;
+    }
+    for (uint32_t i = 0; i < SHOWN_COUNT; ++i) {
+        if (!replace[i] || FSASetPosFile(s_vwii_nand.client, file, at[i]) != FS_ERROR_OK) continue;
+        s_vwii_dma[0] = s_shown[i].real;
         FSAWriteFile(s_vwii_nand.client, s_vwii_dma, 1, 1, file, 0);
     }
     FSACloseFile(s_vwii_nand.client, file);
@@ -1116,7 +1144,7 @@ static int32_t fs_rename(uint32_t paths_ea) {
         rc = fs_guest_path(paths_ea + IOS_MAX_PATH, true, to, host_to, sizeof(host_to));
     if (rc < 0) return rc;
     if (strcmp(from, to) == 0) return IOS_IPC_SUCCESS;
-    if (strcmp(to, SYSCONF_PATH) == 0) restore_language(host_from);
+    if (strcmp(to, SYSCONF_PATH) == 0) restore_sysconf(host_from);
 
     FSError error = FSARename(s_vwii_nand.client, host_from, host_to);
     if (error == FS_ERROR_ALREADY_EXISTS) {
@@ -1431,7 +1459,7 @@ static int32_t do_open(uint32_t block) {
     s_fds[fd].size = size;
     s_fds[fd].position = 0;
     s_fds[fd].writable = writable;
-    overlay_region(fd, path);
+    overlay_settings(fd, path);
     return fd;
 }
 
@@ -1443,7 +1471,7 @@ static int32_t do_close(uint32_t block) {
         FSError error = FSACloseFile(s_vwii_nand.client, s_fds[fd].vwii_file);
         rc = vwii_fsa_to_ios(error);
         if (s_fds[fd].is_sysconf && s_fds[fd].writable)
-            restore_language(VWII_NAND_MOUNT SYSCONF_PATH);
+            restore_sysconf(VWII_NAND_MOUNT SYSCONF_PATH);
     } else if (s_fds[fd].dev->close) {
         s_fds[fd].dev->close(fd);
     }
@@ -1497,11 +1525,12 @@ static int32_t do_read(uint32_t block) {
     const int32_t rc = vwii_read_file(s_fds[fd].vwii_file, dst_ea,
                                       wii_read_u32(block + IPC_OFF_ARG1));
     if (rc <= 0) return rc;
-    if (s_fds[fd].overlay) {
-        for (uint32_t i = 0; i < s_fds[fd].overlay_size; ++i) {
-            const uint32_t at = s_fds[fd].overlay_at + i - s_fds[fd].position;
+    for (uint32_t o = 0; o < MAX_OVERLAYS; ++o) {
+        const Overlay *overlay = &s_fds[fd].overlays[o];
+        for (uint32_t i = 0; i < overlay->size; ++i) {
+            const uint32_t at = overlay->at + i - s_fds[fd].position;
             if (at < (uint32_t)rc)
-                wii_write_u8(dst_ea + at, s_fds[fd].overlay[i]);
+                wii_write_u8(dst_ea + at, overlay->bytes[i]);
         }
     }
     s_fds[fd].position += (uint32_t)rc;

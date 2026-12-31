@@ -10,7 +10,7 @@
 #include "ui/banner_archive.h"
 #include "ui/gx_writer.h"
 
-// The settings screen with all 0 settings
+// The settings screen
 
 enum { SETTINGS_NOTHING = -2, SETTINGS_BACK = -1 };
 
@@ -21,6 +21,6 @@ void settings_draw(GxWriter *w, float alpha, int32_t focus);
 
 int32_t settings_at(float x, float y);
 int32_t settings_next(int32_t from, int32_t step);
-void settings_press(int32_t item);
+void settings_step(int32_t item, int32_t step);
 
 #endif  // RISTRETTO_UI_SETTINGS_H

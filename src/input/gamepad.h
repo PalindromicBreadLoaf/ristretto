@@ -8,6 +8,10 @@
 
 #include "input/wiimote.h"
 
+typedef enum { HOLD_NUNCHUK, HOLD_UPRIGHT, HOLD_SIDEWAYS, HOLD_COUNT } GamepadHold;
+
+void gamepad_set_up(GamepadHold hold, bool narrow);
+
 // Lie to games and say the GamePad is a real Wii Remote trust
 bool gamepad_poll(void);
 bool gamepad_selftest(void);

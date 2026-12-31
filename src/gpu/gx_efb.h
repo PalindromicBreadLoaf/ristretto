@@ -24,11 +24,6 @@ enum {
     GX_EFB_HEIGHT = 528,
 };
 
-// Host pixels per EFB pixel each way while a title runs.
-#ifndef GX_EFB_SCALE
-#define GX_EFB_SCALE 1
-#endif
-
 typedef struct {
     GX2ContextState *context;
     GX2ColorBuffer color;

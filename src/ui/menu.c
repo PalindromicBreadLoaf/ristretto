@@ -541,7 +541,13 @@ static void press_setting(int32_t item) {
     if (item == SETTINGS_NOTHING) return;
     sound_archive_effect(s_menu.sounds, item == SETTINGS_BACK ? SE_CANCEL : SE_DECIDE);
     if (item == SETTINGS_BACK) s_menu.settings = false;
-    else settings_press(item);
+    else settings_step(item, 1);
+}
+
+static void step_setting(int32_t item, int32_t step) {
+    if (item == SETTINGS_NOTHING || item == SETTINGS_BACK) return;
+    sound_archive_effect(s_menu.sounds, SE_DECIDE);
+    settings_step(item, step);
 }
 
 static void move_selection(uint32_t moves, uint32_t trigger) {
@@ -711,6 +717,8 @@ static void settings_input(const VPADStatus *pad, uint32_t moves, Touch touch) {
     else if (s_menu.settings_focus == SETTINGS_NOTHING) focus_setting(settings_next(SETTINGS_NOTHING, 1));
     if (moves & MOVE_UP) focus_setting(settings_next(s_menu.settings_focus, -1));
     if (moves & MOVE_DOWN) focus_setting(settings_next(s_menu.settings_focus, 1));
+    if (moves & MOVE_LEFT) step_setting(s_menu.settings_focus, -1);
+    else if (moves & MOVE_RIGHT) step_setting(s_menu.settings_focus, 1);
     if (touch.tapped) {
         s_menu.hand_until = 0.0f;
         s_menu.settings_focus = settings_at(touch.x, touch.y);

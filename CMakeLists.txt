@@ -14,6 +14,7 @@ endif()
 add_executable(ristretto
     src/main.c
     src/host_log.c
+    src/options.c
     src/audio/audio_out.c
     src/audio/ax_mixer.c
     src/audio/dsp_hle.c
@@ -111,9 +112,6 @@ add_custom_target(version
 add_dependencies(ristretto version)
 
 target_include_directories(ristretto PRIVATE src ${GENERATED_DIR})
-
-set(RISTRETTO_EFB_SCALE 1 CACHE STRING "Internal render resolution (must be a multiple of 640x528)")
-target_compile_definitions(ristretto PRIVATE GX_EFB_SCALE=${RISTRETTO_EFB_SCALE})
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)

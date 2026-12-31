@@ -3,12 +3,14 @@
 
 #include "ui/settings.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <whb/log.h>
 
 #include "mem/wii_dirty.h"
 #include "mem/wii_memory.h"
+#include "options.h"
 #include "ui/menu_draw.h"
 #include "ui/picture.h"
 #include "version.h"
@@ -28,6 +30,8 @@
 #define TEXT_DOWN   8.5f
 #define VERSION_SIZE 18.0f
 #define EMPTY_ALPHA 0.3f
+#define TEXT_INDENT 36.0f
+#define NAME_SHARE  0.5f
 
 #define INK    0x333333FFu
 #define WHITE  0xFFFFFFFFu
@@ -36,19 +40,28 @@
 
 typedef struct {
     const char *name;
-    void      (*press)(void);
+    Option      option;
+    const char *values[3];
 } Setting;
 
-// TODO: Actual settings
 static const Setting kSettings[] = {
-    {NULL, NULL},
+    {"Resolution", OPTION_RESOLUTION, {[RESOLUTION_480P] = "480p", [RESOLUTION_960P] = "960p"}},
+    {"Aspect Ratio", OPTION_ASPECT, {[ASPECT_WIDE] = "16:9", [ASPECT_NARROW] = "4:3"}},
+    {"GamePad Is", OPTION_GAMEPAD,
+     {[GAMEPAD_NUNCHUK] = "Remote + Nunchuk", [GAMEPAD_UPRIGHT] = "Wii Remote",
+      [GAMEPAD_SIDEWAYS] = "Sideways Remote"}},
+    {"Log To File", OPTION_LOG, {[LOG_ON] = "On", [LOG_OFF] = "Off"}},
 };
+
+#define COUNT ((int32_t)(sizeof kSettings / sizeof kSettings[0]))
+_Static_assert(sizeof kSettings / sizeof kSettings[0] <= ROWS, "the screen has no pages");
 
 enum { PIC_BACKGROUND, PIC_TITLE, PIC_ROW, PIC_ROW_ON, PIC_BACK, PIC_BACK_ON, PICTURES };
 
 static struct {
     GxwTexture picture[PICTURES];
     bool       loaded;
+    uint32_t   log_at_start;
 } s_settings;
 
 static const MenuRect kTitle = {24.0f, 27.0f, 408.0f, 36.0f};
@@ -63,12 +76,6 @@ static MenuRect row_rect(uint32_t row) {
     MenuRect r = kFirstRow;
     r.y += (float)row * ROW_STEP;
     return on_screen(r);
-}
-
-static uint32_t count_settings(void) {
-    uint32_t count = 0;
-    while (kSettings[count].name && count < ROWS) ++count;
-    return count;
 }
 
 static bool load_picture(BannerSpan pages, const char *name, uint32_t *used, GxwTexture *out) {
@@ -105,6 +112,7 @@ void settings_load(BannerSpan resources) {
     BannerSpan member, pages = {0};
     uint32_t used = 0;
     uint8_t *data = NULL;
+    s_settings.log_at_start = options_get(OPTION_LOG);
     if (resources.data && banner_u8_find_name(resources, "iplsetting.ash", &member))
         data = banner_unpack(member, &pages.size);
     pages.data = data;
@@ -141,6 +149,16 @@ static void draw_text(GxWriter *w, MenuRect r, uint32_t color, const char *text)
     menu_text(w, r.x + r.w / 2.0f, r.y + r.h / 2.0f + TEXT_DOWN, TEXT_SIZE, r.w - 50.0f, TEXT_CENTER, color, text);
 }
 
+static void draw_setting(GxWriter *w, MenuRect r, uint32_t color, const Setting *setting) {
+    const uint32_t value = options_get(setting->option);
+    const float baseline = r.y + r.h / 2.0f + TEXT_DOWN, room = r.w - 2.0f * TEXT_INDENT;
+    char text[48];
+    const bool later = setting->option == OPTION_LOG && value != s_settings.log_at_start;
+    snprintf(text, sizeof text, "%s%s", setting->values[value], later ? " (next start)" : "");
+    menu_text(w, r.x + TEXT_INDENT, baseline, TEXT_SIZE, room * NAME_SHARE, TEXT_LEFT, color, setting->name);
+    menu_text(w, r.x + r.w - TEXT_INDENT, baseline, TEXT_SIZE, room * (1.0f - NAME_SHARE), TEXT_RIGHT, color, text);
+}
+
 void settings_draw(GxWriter *w, float alpha, int32_t focus) {
     const MenuRect screen = {0, 0, MENU_WIDTH, MENU_HEIGHT}, title = on_screen(kTitle), back = on_screen(kBack);
     if (s_settings.loaded) {
@@ -153,14 +171,12 @@ void settings_draw(GxWriter *w, float alpha, int32_t focus) {
     menu_text(w, title.x + 14.0f, title.y + title.h / 2.0f + TEXT_DOWN - 1.0f, TEXT_SIZE, title.w - 40.0f, TEXT_LEFT,
               fade(INK, alpha), "Ristretto Settings");
 
-    const uint32_t count = count_settings();
-    for (uint32_t i = 0; i < ROWS; ++i) {
-        const MenuRect r = row_rect(i);
-        const bool used = i < count;
-        draw_button(w, r, PIC_ROW, used && focus == (int32_t)i, used ? alpha : alpha * EMPTY_ALPHA);
-        if (used) draw_text(w, r, fade(INK, alpha), kSettings[i].name);
+    for (int32_t i = 0; i < (int32_t)ROWS; ++i) {
+        const MenuRect r = row_rect((uint32_t)i);
+        const bool used = i < COUNT;
+        draw_button(w, r, PIC_ROW, used && focus == i, used ? alpha : alpha * EMPTY_ALPHA);
+        if (used) draw_setting(w, r, fade(INK, alpha), &kSettings[i]);
     }
-    if (count == 0) draw_text(w, row_rect(0), fade(WHITE, alpha), "There are no settings yet");
 
     draw_button(w, back, PIC_BACK, focus == SETTINGS_BACK, alpha);
     draw_text(w, back, fade(INK, alpha), "Back");
@@ -174,19 +190,17 @@ static bool inside(MenuRect r, float x, float y) {
 
 int32_t settings_at(float x, float y) {
     if (inside(on_screen(kBack), x, y)) return SETTINGS_BACK;
-    const uint32_t count = count_settings();
-    for (uint32_t i = 0; i < count; ++i)
-        if (inside(row_rect(i), x, y)) return (int32_t)i;
+    for (int32_t i = 0; i < COUNT; ++i)
+        if (inside(row_rect((uint32_t)i), x, y)) return i;
     return SETTINGS_NOTHING;
 }
 
 int32_t settings_next(int32_t from, int32_t step) {
-    const int32_t count = (int32_t)count_settings();
-    if (from == SETTINGS_NOTHING) return count ? 0 : SETTINGS_BACK;
-    const int32_t at = (from == SETTINGS_BACK ? count : from) + step;
-    return at >= count ? SETTINGS_BACK : at < 0 ? 0 : at;
+    if (from == SETTINGS_NOTHING) return 0;
+    const int32_t at = (from == SETTINGS_BACK ? COUNT : from) + step;
+    return at >= COUNT ? SETTINGS_BACK : at < 0 ? 0 : at;
 }
 
-void settings_press(int32_t item) {
-    if (item >= 0 && item < (int32_t)count_settings() && kSettings[item].press) kSettings[item].press();
+void settings_step(int32_t item, int32_t step) {
+    if (item >= 0 && item < COUNT) options_step(kSettings[item].option, step);
 }

@@ -15,6 +15,7 @@ typedef struct {
     uint32_t xfb_ea;
     uint32_t lines;         // of picture
     bool     idle_pattern;  // draw the test pattern while there is no framebuffer
+    bool     narrow;        // 4:3
 } PresenterView;
 
 bool presenter_init(void);

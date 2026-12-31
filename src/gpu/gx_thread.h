@@ -27,13 +27,16 @@ bool gx_thread_hold(bool hold);
 bool gx_thread_begin_drawing(const GXDrawCallbacks *callbacks, uint32_t scale);
 void gx_thread_end_drawing(void);
 
-bool gx_thread_begin_guest(const GXDrawCallbacks *callbacks);
+bool gx_thread_begin_guest(const GXDrawCallbacks *callbacks, uint32_t scale);
 
 void gx_thread_push(void *user, const uint8_t *bytes, uint32_t len);
 
 bool gx_thread_busy(void);
 
 void gx_thread_set_display(uint32_t xfb_ea, uint32_t lines, bool idle_pattern);
+
+// 4:3 mode
+void gx_thread_set_narrow(bool narrow);
 
 // Diagnostics information
 const GXSubmitter *gx_thread_submitter(void);
