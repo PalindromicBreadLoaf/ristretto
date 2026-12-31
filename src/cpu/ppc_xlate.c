@@ -128,6 +128,7 @@ static uint32_t op_skip_if(uint32_t bit, bool set, uint32_t words) {
     return (16u << 26) | ((set ? 12u : 4u) << 21) | ((CR_HOST * 4u + bit) << 16) | ((words + 1u) * 4u);
 }
 #define CR_LT 0u
+#define CR_GT 1u
 #define CR_EQ 2u
 #define OP_BLR   0x4E800020u
 #define OP_ISYNC 0x4C00012Cu
@@ -446,6 +447,9 @@ static bool wide_site(uint32_t pc) {
 #define BLOCK_INSTS 192u
 #define SIDE_EXITS  64u
 #define COLD_EXITS  512u
+#define FILL_LOOP_INSTS 12u
+#define COUNTS_IN_CTR   32u
+#define NOT_A_FILL      33u
 
 typedef enum { COLD_DISPATCH, COLD_IDLE, COLD_FP, COLD_LINK, COLD_CALL } ColdKind;
 
@@ -1000,18 +1004,31 @@ static void emit_hardware_mem(uint32_t pc, uint32_t w, const MemOp *m) {
     s_code[to_done] = op_b((int32_t)(s_len - to_done) * 4);
 }
 
+static bool targets_hardware(uint32_t pc, uint32_t w, const MemOp *m) {
+    uint32_t ea;
+    const bool predicted = predict_ea(w, m, false, &ea);
+    if (hardware_site(pc) || (predicted && wii_ea_is_mmio(ea | WII_MEM1_EA_UNCACHED)))
+        return true;
+    if (predicted && ea >> 29 != 4u && wii_mem_range(ea, 1))
+        mark_site(s_wide_sites, pc);
+    return false;
+}
+
+static uint32_t mem_base(uint32_t pc, uint32_t a) {
+    if (!wide_site(pc) || a == R_CYCLES || a == R_CTX)
+        return base_gpr(a);
+    const uint32_t ra = read_gpr(a), base = scratch();
+    emit_wide_address(base, ra);
+    return base;
+}
+
 static void emit_mem(uint32_t pc, uint32_t w, const MemOp *m) {
     if (m->fp)
         require_fp(pc);
-
-    uint32_t ea;
-    const bool predicted = predict_ea(w, m, false, &ea);
-    if (hardware_site(pc) || (predicted && wii_ea_is_mmio(ea | WII_MEM1_EA_UNCACHED))) {
+    if (targets_hardware(pc, w, m)) {
         emit_hardware_mem(pc, w, m);
         return;
     }
-    if (predicted && ea >> 29 != 4u && wii_mem_range(ea, 1))
-        mark_site(s_wide_sites, pc);
     const bool wide = wide_site(pc);
 
     int32_t disp = mem_disp(w, m);
@@ -1037,12 +1054,8 @@ static void emit_mem(uint32_t pc, uint32_t w, const MemOp *m) {
             emit(op_addi(base, base, disp));
             disp = 0;
         }
-    } else if (wide && F_A(w) != R_CYCLES && F_A(w) != R_CTX) {
-        const uint32_t ra = read_gpr(F_A(w));
-        base = scratch();
-        emit_wide_address(base, ra);
     } else {
-        base = base_gpr(F_A(w));
+        base = mem_base(pc, F_A(w));
     }
 
     if (m->fp) {
@@ -1069,6 +1082,62 @@ static void emit_mem(uint32_t pc, uint32_t w, const MemOp *m) {
         B.pinned = 0;
         emit_update(w, m);
     }
+}
+
+static uint32_t fill_loop_counter(uint32_t pc) {
+    const uint32_t first = wii_read_u32(pc), base = F_A(first);
+    const int32_t start = (int16_t)first;
+    uint32_t filled = 0, counter = NOT_A_FILL;
+    int32_t moved = 0;
+    if (base == 0 || start >= 0x7FC0)
+        return NOT_A_FILL;
+    for (uint32_t i = 0; i < FILL_LOOP_INSTS; ++i) {
+        const uint32_t w = wii_read_u32(pc + i * 4u), op = w >> 26;
+        const int32_t imm = (int16_t)w;
+        if (op == 36 || op == 37 || op == 54 || op == 55) {     // stw(u), stfd(u)
+            const uint32_t size = op >= 54 ? 8u : 4u, at = (uint32_t)(imm - start);
+            if (moved || F_A(w) != base || at % size || at >= 32u)
+                return NOT_A_FILL;
+            filled |= ((1u << size / 4u) - 1u) << at / 4u;
+            if (op & 1u)
+                moved = imm;
+        } else if (op == 14 && F_D(w) == base && F_A(w) == base) {              // addi
+            moved += imm;
+        } else if (op == 13 && counter == NOT_A_FILL && imm == -1 && F_D(w) == F_A(w) &&
+                   F_D(w) != base) {                                            // addic.
+            counter = F_D(w);
+        } else {
+            const uint32_t bo = F_D(w);
+            if (op != 16 || (w & 3u) || imm != -(int32_t)(i * 4u) || filled != 0xFFu || moved != 32)
+                return NOT_A_FILL;
+            if (counter == NOT_A_FILL)
+                return (bo & 0x16u) == 16u ? COUNTS_IN_CTR : NOT_A_FILL;        // bdnz
+            return (bo & 0x1Cu) == 4u && F_A(w) == CR_EQ ? counter : NOT_A_FILL;     // bne
+        }
+    }
+    return NOT_A_FILL;
+}
+
+static void emit_claim_line(uint32_t pc, uint32_t w, const MemOp *m, uint32_t counter) {
+    if (m->fp)
+        require_fp(pc);
+    if (targets_hardware(pc, w, m))
+        return;
+    const uint32_t base = mem_base(pc, F_A(w)), line = scratch();
+    emit(op_addi(line, base, mem_disp(w, m) + 31));
+    emit(op_rlwinm(line, line, 0, 0, 26));
+    B.pinned = 1u << (line - SCRATCH0);
+    uint32_t left;
+    if (counter == COUNTS_IN_CTR) {
+        left = scratch();
+        emit_read_ctr(left, scratch());
+    } else {
+        left = read_gpr(counter);
+    }
+    emit(enc_d(10, CR_HOST << 2, left, 1));     // cmplwi
+    emit(op_skip_if(CR_GT, false, 1));
+    emit(enc_x(31, 0, 0, line, 1014));
+    B.pinned = 0;
 }
 
 // lmw / stmw as individual accesses.
@@ -1551,6 +1620,9 @@ static uint32_t translate(uint32_t start_pc) {
             emit_rfi();
             flow = FLOW_END;
         } else if (decode_mem(w, &mem)) {
+            const uint32_t counter = mem.store && !mem.indexed ? fill_loop_counter(pc) : NOT_A_FILL;
+            if (counter != NOT_A_FILL)
+                emit_claim_line(pc, w, &mem, counter);
             emit_mem(pc, w, &mem);
             if (wide_site(pc))
                 map[B.count - 1u].pc |= MAP_WIDE;
@@ -2044,6 +2116,23 @@ static const uint32_t kTestCalls[] = {
     0x4E800020, 0x38840003, 0x4BFFFFB0, 0x7CA903A6, 0x4E800420,
 };
 
+static const uint32_t kTestFill[] = {
+    0x3C609000, 0x60632000, 0x38E05A5A, 0x38830044, 0x38000003, 0x90E40004, 0x3400FFFF,
+    0x90E40008, 0x90E4000C, 0x90E40010, 0x90E40014, 0x90E40018, 0x90E4001C, 0x94E40020,
+    0x4082FFDC, 0x38830110, 0x38000002, 0x7C0903A6, 0x90E40000, 0x90040004, 0x90E40008,
+    0x9084000C, 0x90E40010, 0x90E40014, 0x90E40018, 0x90E4001C, 0x38840020, 0x4200FFDC,
+    0x3CA0D000, 0x60A52180, 0x38000002, 0x90E50000, 0x90E50004, 0x90E50008, 0x90E5000C,
+    0x90E50010, 0x90E50014, 0x90E50018, 0x90E5001C, 0x38A50020, 0x3400FFFF, 0x4082FFD8,
+    0x38C30240, 0x38000002, 0x7C0903A6, 0xD8260000, 0xD8460008, 0xD8660010, 0xDC860018,
+    0x38C60008, 0x4200FFEC, 0x38C302A0, 0x38000002, 0x7C0903A6, 0x90E60000, 0x90E60004,
+    0x90E60008, 0x90E6000C, 0x90E60010, 0x90E60014, 0x90E60018, 0x38C60020, 0x4200FFE0,
+    0x38C302F8, 0x38000002, 0x7C0903A6, 0x90E60000, 0x90E60004, 0x90E60008, 0x90E6000C,
+    0x90E60010, 0x90E60014, 0x90E60018, 0x90E6001C, 0x38C60028, 0x4200FFDC, 0x38C30388,
+    0x38000001, 0x90E60000, 0x90E60004, 0x90E60008, 0x90E6000C, 0x90E60010, 0x90E60014,
+    0x90E60018, 0x90E6001C, 0x38C60020, 0x3400FFFF, 0x4082FFD8, 0x7C001FAC, 0x7C0607AC,
+    0x7C9AE3A6, 0x7D1AE2A6,
+};
+
 #define TEST_CODE 0x80006000u
 #define TEST_DATA 0x90002000u
 #define TEST_DATA_SIZE 0x400u
@@ -2381,6 +2470,7 @@ static bool delivery_test(void) {
 bool ppc_xlate_selftest(void) {
     bool ok = compare_test("alu", kTestAlu, sizeof kTestAlu);
     ok &= compare_test("mem", kTestMem, sizeof kTestMem);
+    ok &= compare_test("fill", kTestFill, sizeof kTestFill);
     ok &= compare_test("flow", kTestFlow, sizeof kTestFlow);
     ok &= compare_test("fp", kTestFp, sizeof kTestFp);
     ok &= compare_test("hw", kTestHw, sizeof kTestHw);
