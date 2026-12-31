@@ -526,6 +526,10 @@ static bool refresh_state(GXDrawPipeline *p) {
     for (uint32_t i = 0; i < b->shader->bound.ps_sampler_count; ++i)
         b->textures[i] = gx_texture_cache_get_texture(
             &p->texture, (uint8_t)b->shader->bound.ps_samplers[i].location);
+    if (p->texture.context_lost) {
+        p->texture.context_lost = false;
+        p->efb_bound = false;
+    }
     p->state_dirty = false;
     b->plan_dirty = true;
     return true;
@@ -734,7 +738,7 @@ static void issue_copy(GXDrawPipeline *p, const GXCopyState *copy) {
         const uint32_t lines = copy->scale_invert ? (copy->height - 1u) * 256u / scale + 1u
                                                   : (copy->height - 1u) * scale / 256u + 1u;
         desc.dst_size = lines * copy->dst_stride;
-        gx_texture_cache_new_epoch(&p->texture);
+        gx_texture_cache_new_frame(&p->texture);
         ++p->frame;
     } else {
         if (copy->half_scale) {

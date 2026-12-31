@@ -65,6 +65,8 @@ typedef enum {
 #define GX_TEXTURE_CACHE_CAP 1024
 #define GX_TEXTURE_COPY_CAP  64
 #define GX_TEXTURE_BUDGET    (256u * 1024u * 1024u)
+#define GX_TEXTURE_TILE_AGE  30u
+#define GX_TEXTURE_TILE_RATE (1024u * 1024u)
 #define GX_TEXTURE_TMEM_SIZE (1024u * 1024u)
 
 // BP texture-unit state.
@@ -99,6 +101,8 @@ typedef struct {
     uint32_t   last_used;
     uint32_t   epoch;       // guest memory last compared at
     uint32_t   patched;     // serial of the last copy drawn over it
+    uint32_t   born;
+    bool       tiled;
     uint16_t   next;
     bool       flat;
     uint8_t    texel[4];
@@ -159,6 +163,9 @@ typedef struct {
     GXTexturePatch       patch;
     void                *patch_user;
     uint32_t             copies_made;
+    uint32_t             frame;
+    uint32_t             tiled_bytes;
+    bool                 context_lost;   // a surface copy left GX2 without the drawing context
     bool                 sampler_valid[GX_TEXTURE_MAX_UNITS];
 } GXTextureCache;
 
@@ -196,6 +203,7 @@ void gx_texture_cache_apply_bp(GXTextureCache *cache, uint8_t reg, uint32_t valu
 
 // Compare guest memory again before the next use of each texture.
 void gx_texture_cache_new_epoch(GXTextureCache *cache);
+void gx_texture_cache_new_frame(GXTextureCache *cache);
 
 GXTextureCopy *gx_texture_cache_begin_copy(GXTextureCache *cache, const GXTextureCopyDesc *desc);
 

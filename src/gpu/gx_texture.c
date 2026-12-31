@@ -4,6 +4,7 @@
 #include "gpu/gx_texture.h"
 
 #include <gx2/mem.h>
+#include <gx2/surface.h>
 #include <gx2/utils.h>
 
 #include <malloc.h>
@@ -667,6 +668,37 @@ static uint32_t allocate_texture(GXTextureCache *cache, GX2Texture *texture) {
     return bytes;
 }
 
+// Allocate a surface that only the GPU writes.
+static uint32_t copy_tiled(GXTextureCache *cache, GX2Texture *to, const GX2Texture *from) {
+    *to = *from;
+    to->surface.tileMode = GX2_TILE_MODE_DEFAULT;
+    to->surface.swizzle = 0;
+    const uint32_t bytes = allocate_texture(cache, to);
+    if (!bytes) return 0;
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU, to->surface.image, bytes);
+    for (uint32_t level = 0; level < from->surface.mipLevels; ++level)
+        GX2CopySurface(&from->surface, level, 0, &to->surface, level, 0);
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE, to->surface.image,
+                  bytes);
+    cache->context_lost = true;
+    return bytes;
+}
+
+static void tile_entry(GXTextureCache *cache, GXTextureCacheEntry *entry) {
+    if (entry->tiled || cache->frame - entry->born < GX_TEXTURE_TILE_AGE ||
+        (cache->tiled_bytes && cache->tiled_bytes + entry->bytes > GX_TEXTURE_TILE_RATE))
+        return;
+    entry->tiled = true;
+    GX2Texture tiled;
+    const uint32_t bytes = copy_tiled(cache, &tiled, &entry->texture);
+    if (!bytes) return;
+    gx_stream_retire(entry->texture.surface.image);
+    entry->texture = tiled;
+    cache->bytes += bytes - entry->bytes;
+    cache->tiled_bytes += bytes;
+    entry->bytes = bytes;
+}
+
 static uint32_t surface_pitch_for_level(const GX2Surface *surface, uint32_t level,
                                         uint32_t width) {
     if (level == 0) return surface->pitch;
@@ -866,6 +898,13 @@ void gx_texture_cache_new_epoch(GXTextureCache *cache) {
     ++cache->epoch;
     wii_dirty_tick();
     cache->unit_dirty = 0xFF;
+}
+
+void gx_texture_cache_new_frame(GXTextureCache *cache) {
+    if (!cache) return;
+    ++cache->frame;
+    cache->tiled_bytes = 0;
+    gx_texture_cache_new_epoch(cache);
 }
 
 void gx_texture_cache_reset_state(GXTextureCache *cache) {
@@ -1169,7 +1208,7 @@ static GX2Texture *resolve_unit(GXTextureCache *cache, const GXTextureUnit *unit
             .texture = texture, .source_ea = desc.source_ea, .source_size = desc.source_size,
             .tlut_size = desc.tlut_size, .levels = desc.levels, .image0 = unit->image0,
             .tlut_format = desc.tlutfmt, .source_sum = source_sum, .tlut_hash = tlut_hash,
-            .bytes = bytes, .next = cache->bucket[bucket], .valid = true,
+            .bytes = bytes, .born = cache->frame, .next = cache->bucket[bucket], .valid = true,
         };
         entry->flat = find_flat_texel(&texture.surface, entry->texel);
         cache->bucket[bucket] = (uint16_t)(entry - cache->entry + 1);
@@ -1177,6 +1216,7 @@ static GX2Texture *resolve_unit(GXTextureCache *cache, const GXTextureUnit *unit
     }
     entry->epoch = cache->epoch;
     entry->last_used = ++cache->clock;
+    tile_entry(cache, entry);
     apply_copies(cache, entry, &desc);
     return &entry->texture;
 }
