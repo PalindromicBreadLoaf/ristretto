@@ -47,6 +47,8 @@ bool gx2_bind_build(Gx2BoundShader *out,
                     const GX2AttribStream *attribs, uint32_t attrib_count,
                     const uint8_t *sampler_locs, uint32_t sampler_count);
 
+// Output the vertex colour.
+bool gx2_bind_build_flat(Gx2BoundShader *out, const GX2AttribStream *attribs, uint32_t attrib_count);
 bool gx2_bind_build_direct(Gx2BoundShader *out, bool modulate, bool split_depth,
                              const GX2AttribStream *attribs, uint32_t attrib_count);
 

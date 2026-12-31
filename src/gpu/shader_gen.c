@@ -366,7 +366,7 @@ void shader_gen_ps_shape(const ShaderGenPs *cfg, Gx2PsShape *out)
 {
     memset(out, 0, sizeof(*out));
     uint32_t inputs = 0;
-    if (cfg->modulate_color) out->input_semantics[inputs++] = 0;
+    if (cfg->modulate_color || !cfg->sample_texture) out->input_semantics[inputs++] = 0;
     if (cfg->sample_texture) out->input_semantics[inputs++] = 1;
     out->num_inputs = inputs;
     out->num_gprs = cfg->split_depth ? 3 : inputs ? inputs : 1;
@@ -529,6 +529,11 @@ bool shader_gen_selftest(void)
         return false;
     if (pshape.num_gprs != 2 || pshape.num_inputs != 2)
         return false;
+
+    const ShaderGenPs flat_cfg = {0};
+    if (shader_gen_ps(ps_buf, sizeof(ps_buf), &flat_cfg) == 0) return false;
+    shader_gen_ps_shape(&flat_cfg, &pshape);
+    if (pshape.num_inputs != 1 || pshape.input_semantics[0] != 0) return false;
 
     // A multi-texcoord passthrough VS exports colour + one param per texcoord,
     // with consecutive semantics that line up with the TEV PS interpolants.

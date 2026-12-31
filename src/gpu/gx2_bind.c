@@ -136,25 +136,25 @@ bool gx2_bind_build(Gx2BoundShader *out,
     return true;
 }
 
-bool gx2_bind_build_direct(Gx2BoundShader *out, bool modulate, bool split_depth,
-                             const GX2AttribStream *attribs, uint32_t attrib_count) {
+static bool build_simple(Gx2BoundShader *out, const ShaderGenPs *ps_cfg,
+                         const GX2AttribStream *attribs, uint32_t attrib_count) {
     if (!out) return false;
 
     static uint8_t vs_buf[512];
     static uint8_t ps_buf[512];
 
-    ShaderGenVs vs_cfg = {.has_color = true, .num_texcoords = 1};
-    ShaderGenPs ps_cfg = {.sample_texture = true, .modulate_color = modulate,
-                          .split_depth = split_depth};
+    const uint32_t textures = ps_cfg->sample_texture ? 1u : 0u;
+    ShaderGenVs vs_cfg = {.has_color = true, .num_texcoords = textures,
+                          .transform_position = true};
 
     size_t vs_size = shader_gen_vs(vs_buf, sizeof(vs_buf), &vs_cfg);
-    size_t ps_size = shader_gen_ps(ps_buf, sizeof(ps_buf), &ps_cfg);
+    size_t ps_size = shader_gen_ps(ps_buf, sizeof(ps_buf), ps_cfg);
     if (vs_size == 0 || ps_size == 0) return false;
 
     Gx2VsShape vshape;
     Gx2PsShape pshape;
     shader_gen_vs_shape(&vs_cfg, &vshape);
-    shader_gen_ps_shape(&ps_cfg, &pshape);
+    shader_gen_ps_shape(ps_cfg, &pshape);
 
     Gx2VsRegs vregs;
     Gx2PsRegs pregs;
@@ -162,7 +162,19 @@ bool gx2_bind_build_direct(Gx2BoundShader *out, bool modulate, bool split_depth,
 
     static const uint8_t sampler_loc[1] = {0};
     return gx2_bind_build(out, vs_buf, vs_size, &vregs, ps_buf, ps_size, &pregs,
-                          attribs, attrib_count, sampler_loc, 1);
+                          attribs, attrib_count, sampler_loc, textures);
+}
+
+bool gx2_bind_build_flat(Gx2BoundShader *out, const GX2AttribStream *attribs, uint32_t attrib_count) {
+    const ShaderGenPs cfg = {0};
+    return build_simple(out, &cfg, attribs, attrib_count);
+}
+
+bool gx2_bind_build_direct(Gx2BoundShader *out, bool modulate, bool split_depth,
+                             const GX2AttribStream *attribs, uint32_t attrib_count) {
+    const ShaderGenPs cfg = {.sample_texture = true, .modulate_color = modulate,
+                             .split_depth = split_depth};
+    return build_simple(out, &cfg, attribs, attrib_count);
 }
 
 bool gx2_bind_build_tev(Gx2BoundShader *out, const TevConfig *cfg,

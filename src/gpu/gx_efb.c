@@ -39,14 +39,15 @@ static GX2ChannelMask color_mask(bool color_enable, bool alpha_enable) {
     return (GX2ChannelMask)0;
 }
 
+typedef enum { QUAD_FLAT, QUAD_COPY, QUAD_DEPTH, QUAD_TEV } QuadKind;
+
 typedef struct {
     float position[3];
     float color[4];
     float texcoord[2];
 } QuadVertex;
 
-static bool build_quad_shader(Gx2BoundShader *out, const TevConfig *tev, bool textured,
-                              bool split_depth) {
+static bool build_quad_shader(Gx2BoundShader *out, QuadKind kind, const TevConfig *tev) {
     const GX2AttribStream attribs[3] = {
         {
             .location = 0, .buffer = 0, .offset = offsetof(QuadVertex, position),
@@ -70,21 +71,21 @@ static bool build_quad_shader(Gx2BoundShader *out, const TevConfig *tev, bool te
             .endianSwap = GX2_ENDIAN_SWAP_DEFAULT,
         },
     };
-    if (!tev) return gx2_bind_build_direct(out, false, split_depth, attribs, 3);
-    return gx2_bind_build_tev_ex(out, tev, true, NULL, attribs, textured ? 3u : 2u);
+    switch (kind) {
+    case QUAD_FLAT: return gx2_bind_build_flat(out, attribs, 2);
+    case QUAD_TEV:  return gx2_bind_build_tev_ex(out, tev, true, NULL, attribs, 3);
+    default:        return gx2_bind_build_direct(out, false, kind == QUAD_DEPTH, attribs, 3);
+    }
 }
 
 static bool init_shaders(GXEfb *efb) {
-    TevConfig tev;
-    gx_tev_reset(&tev);
-    tev.stage[0].color.d = GX_CC_RASC;
-    tev.stage[0].alpha.d = GX_CA_RASA;
-    if (!build_quad_shader(&efb->clear_shader, &tev, false, false)) return false;
-
-    if (!build_quad_shader(&efb->copy_shader, NULL, true, false)) return false;
-    if (!build_quad_shader(&efb->depth_shader, NULL, true, true)) return false;
+    if (!build_quad_shader(&efb->clear_shader, QUAD_FLAT, NULL) ||
+        !build_quad_shader(&efb->copy_shader, QUAD_COPY, NULL) ||
+        !build_quad_shader(&efb->depth_shader, QUAD_DEPTH, NULL))
+        return false;
 
     static const float weight[3] = {66.0f / 256.0f, 129.0f / 256.0f, 25.0f / 256.0f};
+    TevConfig tev;
     gx_tev_reset(&tev);
     tev.num_stages = 3;
     for (uint8_t i = 0; i < 3; ++i) {
@@ -102,7 +103,7 @@ static bool init_shaders(GXEfb *efb) {
         tev.konst[0][i] = weight[i];
         tev.color[1][i] = 16.0f / 255.0f;
     }
-    if (!build_quad_shader(&efb->luma_shader, &tev, true, false)) return false;
+    if (!build_quad_shader(&efb->luma_shader, QUAD_TEV, &tev)) return false;
     gx_tev_build_ps_cfile(&tev, efb->luma_cfile);
     return true;
 }
@@ -311,12 +312,11 @@ bool gx_efb_clear(GXEfb *efb, const GXClearState *clear) {
         }
     }
 
-    static const float zero_cfile[GX_TEV_PS_CFILE_COUNT][4] = {{0}};
     const GXViewportState full_viewport = {
         .x = 0.0f, .y = 0.0f, .width = GX_EFB_WIDTH, .height = GX_EFB_HEIGHT,
         .near_z = 0.0f, .far_z = 1.0f,
     };
-    apply_shader(&efb->clear_shader, zero_cfile);
+    apply_shader(&efb->clear_shader, NULL);
     gx_efb_apply_viewport(&full_viewport);
     gx_efb_apply_scissor(&clear->rect);
     apply_overwrite(clear->color_enable, clear->alpha_enable, clear->depth_enable);
