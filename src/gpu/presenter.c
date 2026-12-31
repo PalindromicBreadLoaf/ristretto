@@ -8,6 +8,8 @@
 #include <string.h>
 
 #include <coreinit/time.h>
+#include <gx2/clear.h>
+#include <gx2/context.h>
 #include <gx2/display.h>
 #include <gx2/draw.h>
 #include <gx2/event.h>
@@ -26,6 +28,7 @@
 #include <whb/log.h>
 
 #include "gpu/gx2_bind.h"
+#include "gpu/gx_mem1.h"
 #include "gpu/tev_modulate_shader.h"
 #include "gpu/xfb_present.h"
 #include "mem/wii_memory.h"
@@ -213,7 +216,16 @@ static struct {
     OSTime     next_cpu_frame;
 } s_present;
 
+static void shrink_depth(GX2DepthBuffer *depth) {
+    gx_mem1_free(depth->surface.image);
+    depth->surface.width = depth->surface.height = 8;
+    GX2CalcSurfaceSizeAndAlignment(&depth->surface);
+    depth->surface.image = gx_mem1_alloc(depth->surface.imageSize, depth->surface.alignment);
+}
+
 bool presenter_init(void) {
+    shrink_depth(WHBGfxGetTVDepthBuffer());
+    shrink_depth(WHBGfxGetDRCDepthBuffer());
     if (!WHBGfxLoadGFDShaderGroup(&s_present.group, 0, g_tevModulateShaderGsh)) return false;
     WHBGfxInitShaderAttribute(&s_present.group, "a_position", 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32);
     WHBGfxInitShaderAttribute(&s_present.group, "a_color", 1, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32);
@@ -296,8 +308,13 @@ void __wrap_GX2SetDRCBuffer(void *buffer, uint32_t size, GX2DrcRenderMode mode, 
     __real_GX2SetDRCBuffer(buffer, size, mode, format, GX2_BUFFERING_MODE_TRIPLE);
 }
 
-static void draw_screen(const GX2Texture *texture, bool pattern) {
-    if (!texture || pattern) WHBGfxClearColor(0.1f, 0.1f, 0.12f, 1.0f);
+static void clear_screen(bool tv, float r, float g, float b) {
+    GX2ClearColor(tv ? WHBGfxGetTVColourBuffer() : WHBGfxGetDRCColourBuffer(), r, g, b, 1.0f);
+    GX2SetContextState(tv ? WHBGfxGetTVContextState() : WHBGfxGetDRCContextState());
+}
+
+static void draw_screen(bool tv, const GX2Texture *texture, bool pattern) {
+    if (!texture || pattern) clear_screen(tv, 0.1f, 0.1f, 0.12f);
     if (!texture) return;
     GX2SetDepthOnlyControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS);
     GX2FetchShader  *fs = s_present.generated ? &s_present.bound.fs : &s_present.group.fetchShader;
@@ -336,10 +353,10 @@ bool presenter_update(GXDrawPipeline *draw, const PresenterView *view) {
 
     if (draw) gx_draw_release_context(draw);
     WHBGfxBeginRenderTV();
-    draw_screen(texture, pattern);
+    draw_screen(true, texture, pattern);
     WHBGfxFinishRenderTV();
     WHBGfxBeginRenderDRC();
-    draw_screen(texture, pattern);
+    draw_screen(false, texture, pattern);
     WHBGfxFinishRenderDRC();
     GX2SwapScanBuffers();
     __atomic_fetch_add(&s_present.count, 1u, __ATOMIC_RELAXED);
