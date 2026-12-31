@@ -1285,6 +1285,7 @@ static int32_t spr_offset(uint32_t spr, bool write) {
     case 26: return OFF(c.srr0);
     case 27: return OFF(c.srr1);
     case 1008: return OFF(c.hid0);
+    case 922: return OFF(c.dmau);
     case 920: return write ? -1 : OFF(c.hid2);
     default: break;
     }
