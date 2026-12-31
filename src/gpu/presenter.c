@@ -260,8 +260,8 @@ bool presenter_init(void) {
          .endianSwap = GX2_ENDIAN_SWAP_DEFAULT},
     };
 
-    s_present.generated = gx2_bind_build_direct(&s_present.bound, true, false, attribs, 3);
-    WHBLogPrintf("gx2_bind: modulate shader %s",
+    s_present.generated = gx2_bind_build_direct(&s_present.bound, false, false, attribs, 3);
+    WHBLogPrintf("gx2_bind: screen shader %s",
                  s_present.generated ? "GENERATED" : "FAILED: using built-in .gsh");
     return true;
 }
@@ -317,9 +317,10 @@ static void draw_screen(bool tv, const GX2Texture *texture, bool pattern) {
     if (!texture || pattern) clear_screen(tv, 0.1f, 0.1f, 0.12f);
     if (!texture) return;
     GX2SetDepthOnlyControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS);
-    GX2FetchShader  *fs = s_present.generated ? &s_present.bound.fs : &s_present.group.fetchShader;
-    GX2VertexShader *vs = s_present.generated ? &s_present.bound.vs : s_present.group.vertexShader;
-    GX2PixelShader  *ps = s_present.generated ? &s_present.bound.ps : s_present.group.pixelShader;
+    const bool generated = s_present.generated && !pattern;
+    GX2FetchShader  *fs = generated ? &s_present.bound.fs : &s_present.group.fetchShader;
+    GX2VertexShader *vs = generated ? &s_present.bound.vs : s_present.group.vertexShader;
+    GX2PixelShader  *ps = generated ? &s_present.bound.ps : s_present.group.pixelShader;
     drawQuadPass(fs, vs, ps, ps->samplerVars[0].location, texture,
                  pattern ? &s_present.point : &s_present.linear,
                  pattern ? &s_present.pattern_pos : &s_present.full_pos,
