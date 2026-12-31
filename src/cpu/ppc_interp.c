@@ -4,6 +4,7 @@
 #include "cpu/ppc_interp.h"
 #include "cpu/guest_clock.h"
 #include "cpu/ppc_decode.h"
+#include "mem/burst_copy.h"
 #include "mem/wii_cp.h"
 #include "mem/wii_dirty.h"
 #include "mem/wii_memory.h"
@@ -379,7 +380,7 @@ static void locked_cache_dma(uint32_t dmau, uint32_t dmal) {
     if (dmal & 0x10u) {
         memcpy(cache, memory, lines * 32u);
     } else {
-        memcpy(memory, cache, lines * 32u);
+        burst_copy(memory, cache, lines * 32u);
         wii_dirty_mark(dmau & ~0x1Fu, lines * 32u);
     }
 }
